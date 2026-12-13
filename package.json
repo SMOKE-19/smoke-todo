@@ -9,7 +9,6 @@
     "test": "cargo test --locked --workspace",
     "build": "cargo build --locked --release -p smoke-todo-gpui",
     "desktop:build": "node scripts/build-native.mjs",
-    "desktop:build:windows": "node scripts/build-native.mjs --windows",
-    "desktop:deliver": "node scripts/deliver-installer.mjs"
+    "desktop:build:windows": "node scripts/build-native.mjs --windows"
   }
 }

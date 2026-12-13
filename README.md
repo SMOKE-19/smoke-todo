@@ -2,7 +2,7 @@
 
 Windows용 업무 관리 앱입니다. 업무를 한 번 등록하면 보드에서 상태를 바꾸고, 달력에서 예정일을 정하고, 같은 업무에 Excel 표와 검증 기록을 남길 수 있습니다. Rust와 GPUI로 만들었으며 업무 데이터는 로컬 SQLite와 파일에 저장합니다.
 
-[Windows x64 설치 파일 받기](https://github.com/SMOKE-19/smoke-todo/releases/latest) · [업데이트 CMD 받기](https://github.com/SMOKE-19/smoke-todo/releases/latest/download/Update-SmokeTodo.cmd)
+[Windows x64 설치 파일 받기](https://github.com/SMOKE-19/smoke-todo/releases/latest)
 
 ## Dark Forest Green · R02
 
@@ -63,14 +63,8 @@ Windows에 설치한 뒤 시작 메뉴에서 **Smoke Todo**를 엽니다. 창을
 ### 업데이트
 
 1. 작업을 저장하고 트레이 메뉴에서 **종료**를 선택하세요.
-2. 시작 메뉴의 **Smoke Todo 업데이트**를 실행하거나 [Update-SmokeTodo.cmd](https://github.com/SMOKE-19/smoke-todo/releases/latest/download/Update-SmokeTodo.cmd)를 내려받아 더블클릭하세요.
-3. 설치에 성공하면 창이 자동으로 닫힙니다. 시작 메뉴에서 앱을 다시 여세요.
-
-이미 같은 버전이 설치되어 있으면 설치 파일을 받지 않고 `already installed` 오류를 표시합니다. 오류가 나면 키를 누를 때까지 창이 열려 있습니다. 더 오래된 버전으로 자동 전환하지 않습니다.
-
-0.2.0 이하에서 전환할 때는 위 링크의 새 CMD나 최신 설치 파일을 한 번 실행하세요. 설치하면 시작 메뉴의 업데이트 명령도 바뀝니다. 별도 폴더에 복사해 둔 이전 CMD는 새 파일로 교체하세요.
-
-[CMD 소스](scripts/Update-SmokeTodo.cmd)는 GitHub Releases에서 최신 정식 버전의 `latest.json`을 읽고 해당 태그의 설치 파일을 받습니다. 설치 전에는 설치 파일을, 설치 후에는 앱 실행 파일을 SHA-256으로 확인합니다. 앱 자체는 시작할 때 업데이트를 확인하지 않습니다.
+2. [최신 GitHub 릴리스](https://github.com/SMOKE-19/smoke-todo/releases/latest)에서 `smoke-todo-<버전>-gpui-windows-x64-setup.exe`를 받으세요. PowerShell의 `Get-FileHash`로 확인한 SHA-256이 같은 릴리스의 `latest.json`에 있는 `sha256`과 일치하는지 확인하세요.
+3. 설치 파일을 실행한 뒤 시작 메뉴에서 **Smoke Todo**를 다시 여세요. 기존 설치 경로와 업무 데이터가 유지됩니다.
 
 | 작업 | 기본 단축키 |
 |---|---|
@@ -148,8 +142,8 @@ Rust 개발 환경에서 프로젝트 루트의 `cargo run --locked -p smoke-tod
 
 1. `package.json`과 `native/Cargo.toml`의 버전을 함께 올리고 `Cargo.lock`을 갱신합니다. 설치된 버전과 비교하므로 같은 버전의 파일을 바꿔 배포하지 않습니다.
 2. Windows에서 Node.js, NSIS, Rust MSVC와 Windows SDK를 준비한 뒤 `npm run desktop:build -- --candidate`를 실행합니다. MinGW·NSIS·D3D11 셰이더가 준비된 Linux에서는 `npm run desktop:build:windows -- --candidate`를 사용합니다.
-3. `artifacts/candidates/`에서 해당 버전의 `smoke-todo-<버전>-gpui-windows-x64-setup.exe`, `latest.json`, `Update-SmokeTodo.cmd` 세 파일을 확인합니다. PowerShell의 `Get-FileHash`로 설치 파일과 설치된 `smoke-todo.exe`를 각각 `sha256`, `exeSha256`과 대조합니다.
-4. 빌드한 커밋을 대상으로 GitHub Releases에 `v<버전>` 초안을 만들고 세 파일을 원래 이름으로 첨부한 뒤 최신 정식 릴리스로 게시합니다. 빌드와 업로드는 모두 수동으로 진행합니다.
+3. `artifacts/candidates/`에서 해당 버전의 `smoke-todo-<버전>-gpui-windows-x64-setup.exe`와 `latest.json`을 확인합니다. PowerShell의 `Get-FileHash`로 설치 파일과 설치된 `smoke-todo.exe`를 각각 `sha256`, `exeSha256`과 대조합니다.
+4. 빌드한 커밋을 대상으로 GitHub Releases에 `v<버전>` 초안을 만들고 위 두 파일만 원래 이름으로 첨부한 뒤 최신 정식 릴리스로 게시합니다. 빌드와 업로드는 모두 수동으로 진행합니다.
 
 ### 프로젝트 구성
 

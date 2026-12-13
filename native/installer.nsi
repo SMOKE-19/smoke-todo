@@ -35,8 +35,6 @@ Section "Smoke Todo"
   SetOutPath "$INSTDIR"
   ClearErrors
   File /oname=smoke-todo.new.exe "${BIN}\smoke-todo-gpui.exe"
-  ; Upgrade the Start Menu updater together with the application.
-  File "/oname=Update-SmokeTodo.cmd" "${UPDATER}"
   File "..\THIRD_PARTY_NOTICES.txt"
   SetOutPath "$INSTDIR\tools"
   File "${BIN}\smoke-todo-verifier.exe"
@@ -60,7 +58,6 @@ Section "Smoke Todo"
   ClearErrors
   WriteUninstaller "$INSTDIR\uninstall.exe"
   CreateShortcut "$SMPROGRAMS\Smoke Todo.lnk" "$INSTDIR\smoke-todo.exe" "" "$INSTDIR\smoke-todo.exe" 0
-  CreateShortcut "$SMPROGRAMS\Smoke Todo 업데이트.lnk" "$INSTDIR\Update-SmokeTodo.cmd"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Smoke Todo" "DisplayName" "Smoke Todo"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Smoke Todo" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
@@ -72,6 +69,9 @@ Section "Smoke Todo"
   SetErrorLevel 1
   Abort
   done:
+  ; Retire the legacy updater only after a successful installation.
+  Delete "$SMPROGRAMS\Smoke Todo 업데이트.lnk"
+  Delete "$INSTDIR\Update-SmokeTodo.cmd"
 SectionEnd
 
 Section "Uninstall"

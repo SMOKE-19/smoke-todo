@@ -1,10 +1,13 @@
-import path from 'node:path';
-import { homedir } from 'node:os';
-import { existsSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { createReadStream, existsSync } from 'node:fs';
 import { mkdir, readFile, writeFile, rename, mkdtemp, readdir, rm } from 'node:fs/promises';
-import { root, manifestPath, installerName, sha256, run, deliver, loadConfig } from './delivery.mjs';
-import { publicManifest, renderUpdater, stageUpdate } from './update-feed.mjs';
+import { spawn } from 'node:child_process';
+import { homedir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const manifestPath = path.join(root, 'artifacts/last-windows-build.json');
 const args = new Set(process.argv.slice(2));
 const cross = args.has('--windows') && process.platform === 'linux';
 const windows = cross || process.platform === 'win32';
@@ -14,9 +17,27 @@ const target = cross ? 'x86_64-pc-windows-gnu' : 'x86_64-pc-windows-msvc';
 const portable = path.resolve(root, env.CARGO_TARGET_DIR ?? (cross ? 'target/windows-check' : 'target'));
 env.CARGO_TARGET_DIR = portable;
 
+function run(executable, args, options = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(executable, args, { cwd:root, ...options });
+    let stdout = '', stderr = '';
+    child.stdout?.on('data', chunk => { stdout += chunk; });
+    child.stderr?.on('data', chunk => { stderr += chunk; });
+    child.on('error', reject);
+    child.on('close', code => code === 0 ? resolve(stdout.trim())
+      : reject(new Error(`${executable} exited ${code}: ${stderr.trim() || stdout.trim()}`)));
+  });
+}
+
+async function sha256(file) {
+  const hash = createHash('sha256');
+  for await (const chunk of createReadStream(file)) hash.update(chunk);
+  return hash.digest('hex');
+}
+
 async function main() {
   if (args.has('--help')) {
-    console.log('node scripts/build-native.mjs [--windows] [--candidate]\n--windows: cross-build Windows x64 on Linux. Set GPUI_SHADERS_DIR to matching compiled D3D11 shaders, or install vkd3d-compiler.\n--candidate: package without changing the update feed or sending the installer.');
+    console.log('node scripts/build-native.mjs [--windows] [--candidate]\n--windows: cross-build Windows x64 on Linux. Set GPUI_SHADERS_DIR to matching compiled D3D11 shaders, or install vkd3d-compiler.\n--candidate: write the installer and latest.json to artifacts/candidates without replacing the last build record.');
     return;
   }
   for (const arg of args) if (!['--windows','--candidate'].includes(arg)) throw Error(`Unknown option: ${arg}`);
@@ -89,11 +110,8 @@ async function main() {
   const staging = await mkdtemp(path.join(path.dirname(output),'.package-'));
   try {
     const setup = path.join(staging,path.basename(output));
-    const updater = await renderUpdater();
-    const updaterFile = path.join(staging,'Update-SmokeTodo.cmd');
-    await writeFile(updaterFile,updater);
     const opt = cross ? '-D' : '/D';
-    await run('makensis',[opt+'BIN='+path.join(portable,target,'release'),opt+'VERSION='+version,opt+'SETUP='+setup,opt+'UPDATER='+updaterFile,path.join(root,'native/installer.nsi')],{env,stdio:'inherit'});
+    await run('makensis',[opt+'BIN='+path.join(portable,target,'release'),opt+'VERSION='+version,opt+'SETUP='+setup,path.join(root,'native/installer.nsi')],{env,stdio:'inherit'});
     if (!existsSync(setup)) throw Error('NSIS did not produce the installer');
     if (cross) {
       const extracted = path.join(staging,'extracted');
@@ -103,7 +121,6 @@ async function main() {
       const contents = [
         ['smoke-todo.new.exe',path.join(bin,'smoke-todo-gpui.exe')],
         ['tools/smoke-todo-verifier.exe',path.join(bin,'smoke-todo-verifier.exe')],
-        ['Update-SmokeTodo.cmd',updaterFile],
         ['THIRD_PARTY_NOTICES.txt',path.join(root,'THIRD_PARTY_NOTICES.txt')],
       ];
       for (const name of await readdir(path.join(root,'core/protocol'))) {
@@ -112,25 +129,28 @@ async function main() {
       for (const [member,source] of contents) {
         if (await sha256(path.join(extracted,member)) !== await sha256(source)) throw Error('Installer content mismatch: '+member);
       }
+      if ((await readdir(extracted,{recursive:true})).some(file=>/\.cmd$/i.test(file))) {
+        throw Error('Unexpected batch script in installer');
+      }
     }
     await rename(setup,output);
     const digest = await sha256(output);
     console.log(`${file}\nSHA-256: ${digest}`);
     const exeSha256=await sha256(path.join(portable,target,'release','smoke-todo-gpui.exe'));
     if (args.has('--candidate')) {
-      await rename(updaterFile,path.join(path.dirname(output),'Update-SmokeTodo.cmd'));
-      await writeFile(path.join(path.dirname(output),'latest.json'),publicManifest({version,ui:'gpui',sha256:digest,exeSha256}));
+      const metadata = {product:'smoke-todo',platform:'windows-x64',version,ui:'gpui',sha256:digest,exeSha256};
+      await writeFile(path.join(path.dirname(output),'latest.json'),JSON.stringify(metadata)+'\n');
       return;
     }
-    let revision='uncommitted';
-    try { revision=await run('git',['rev-parse','--short=12','HEAD']); } catch { /* First local build. */ }
-    const manifest = {file,version,ui:'gpui',sha256:digest,exeSha256,revision,dirty:Boolean(await run('git',['status','--porcelain'])),builtAt:new Date().toISOString(),remoteName:installerName};
-    await stageUpdate(manifest,updater);
+    let revision='uncommitted', dirty=true;
+    try {
+      revision=await run('git',['rev-parse','--short=12','HEAD']);
+      dirty=Boolean(await run('git',['status','--porcelain']));
+    } catch { /* Source archive without Git metadata. */ }
+    const manifest = {file,version,ui:'gpui',sha256:digest,exeSha256,revision,dirty,builtAt:new Date().toISOString()};
     const tmp = path.join(staging,'manifest.json');
     await writeFile(tmp,JSON.stringify(manifest,null,2)+'\n');
     await rename(tmp,manifestPath);
-    const config=await loadConfig();
-    if (config) await deliver(manifest,config);
   } finally {
     await rm(staging,{recursive:true,force:true});
   }
