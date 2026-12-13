@@ -58,13 +58,30 @@ async function main() {
     cargoArgs.push('--target',target);
     // Rust embeds source paths in panic locations even after stripping symbols.
     const flags = env.CARGO_ENCODED_RUSTFLAGS?.split('\x1f') ?? (env.RUSTFLAGS ?? '').split(' ').filter(Boolean);
-    for (const [dir,alias] of [[homedir(),'/user'],[env.CARGO_HOME || path.join(homedir(),'.cargo'),'/cargo'],[root,'/src']]) {
+    const prefixes = [[homedir(),'/user'],[env.CARGO_HOME || path.join(homedir(),'.cargo'),'/cargo'],[root,'/src']];
+    for (const [dir,alias] of prefixes) {
       flags.push(`--remap-path-prefix=${dir}=${alias}`);
     }
     env.CARGO_ENCODED_RUSTFLAGS = flags.join('\x1f');
+    if (cross) {
+      // Native dependencies also embed __FILE__ in assertions.
+      const key = 'CFLAGS_x86_64_pc_windows_gnu';
+      const maps = prefixes.filter(([dir]) => !/\s/.test(dir)).map(([dir,alias]) => `-ffile-prefix-map=${dir}=${alias}`);
+      env[key] = [env[key], ...maps].filter(Boolean).join(' ');
+    }
   }
   await run('cargo',cargoArgs,{env,stdio:'inherit'});
   if (!windows) return;
+  for (const name of ['smoke-todo-gpui.exe','smoke-todo-verifier.exe']) {
+    const binary = await readFile(path.join(portable,target,'release',name));
+    for (const dir of [homedir(),root,env.CARGO_HOME].filter(Boolean)) {
+      for (const prefix of [dir,dir.replaceAll('\\','/')]) {
+        if (binary.includes(prefix) || binary.includes(Buffer.from(prefix,'utf16le'))) {
+          throw Error(`Private build path detected in ${name}. Check compiler path mappings.`);
+        }
+      }
+    }
+  }
   const version = JSON.parse(await readFile(path.join(root,'package.json'),'utf8')).version;
   const file = `artifacts/${args.has('--candidate')?'candidates/':''}smoke-todo-${version}-gpui-windows-x64-setup.exe`;
   const output = path.join(root,file);
