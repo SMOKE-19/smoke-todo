@@ -361,37 +361,7 @@ impl Console {
                 .child(muted("/", cx));
         }
         let crumb = div().child(self.page.title());
-        bar = bar
-            .child(div().flex_1().min_w_0().flex().child(crumb.truncate()))
-            .child(
-                self.button(
-                    if t.is_dark() { "라이트" } else { "다크" },
-                    cx,
-                    |s, w, c| {
-                        let dark = !c.theme().is_dark();
-                        std::fs::write(
-                            s.store.root().join("theme"),
-                            if dark { "dark" } else { "light" },
-                        )?;
-                        theme(
-                            if dark {
-                                ThemeMode::Dark
-                            } else {
-                                ThemeMode::Light
-                            },
-                            Some(w),
-                            c,
-                        );
-                        Ok(())
-                    },
-                )
-                .icon(if t.is_dark() {
-                    IconName::Sun
-                } else {
-                    IconName::Moon
-                })
-                .ghost(),
-            );
+        bar = bar.child(div().flex_1().min_w_0().flex().child(crumb.truncate()));
         let detail = self.page.task_id().is_some();
         let mut heading = toolbar().child(label).child(div().flex_1());
         if matches!(self.page, Page::Today | Page::Board(_) | Page::Tree(_)) {

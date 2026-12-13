@@ -75,10 +75,10 @@ impl Console {
                 .child(serde_yaml_ng::to_string(data).unwrap_or_default()),
             Page::Compose(_)=>return self.composer(cx),
             Page::Search{scope,..}=>{
-                let scope=*scope;
+                let scope=if *scope=="rag" {"search"} else {*scope};
                 pane=pane.child(Input::new(&self.search)).child(toolbar()
                     .child(self.button("검색",cx,move |s,w,c|s.go(Page::Search{scope,text:s.search.read(c).value().to_string()},w,c)))
-                    .child(self.button("외부 RAG 검색",cx,|s,w,c|s.go(Page::Search{scope:"rag",text:s.search.read(c).value().to_string()},w,c))));
+                    .child(self.button("외부 RAG 검색 · OC",cx,|s,w,c|s.go(Page::Search{scope:"rag",text:s.search.read(c).value().to_string()},w,c))));
             }
             Page::Board(_)=>return self.board(cx),
             Page::Calendar(month)=>return self.calendar(*month,cx),
@@ -126,15 +126,16 @@ impl Console {
                     .link(|_,_|None).image_source(|_|Arc::new(Image::empty()).into()))
                     .child(self.edit("업무에 자료 연결","save_external",json!({"source":"VAULT","source_key":path,"title":path,"description":""}),"task",&json!(""),cx));
             }
-            Page::Mail(id)=>return pane.child(serde_yaml_ng::to_string(data).unwrap_or_default())
-                .child(self.edit("업무에 메일 연결","save_external",json!({"source":"RAG","source_key":id,"title":data["title"].as_str().unwrap_or(id),"description":""}),"task",&json!(""),cx)),
+            Page::Mail(id)=>return pane.child(section(text(data,"title").to_owned()))
+                .child(text(data,"text").to_owned()).child(muted(format!("출처: {}",text(data,"locator")),cx))
+                .child(self.edit("업무에 자료 연결","save_external",json!({"source":"RAG","source_key":id,"title":data["title"],"description":format!("{}\n출처: {}",text(data,"text"),text(data,"locator"))}),"task",&json!(""),cx)),
             _=>{}
         }
         for row in rows(data).take(PAGE) {
             let id = text(row, "id").to_owned();
             let page = match (text(row, "source"), &self.page) {
                 ("VAULT", _) => Page::Document(id.clone()),
-                ("RAG", _) => Page::Mail(id.clone()),
+                ("RAG", _) => Page::Mail(text(row, "source_key").to_owned()),
                 ("RESOURCE", _) | (_, Page::Captures) => Page::Resource(id.clone()),
                 (_, Page::Projects) => {
                     pane = pane.child(self.link(text(row, "title"), Page::Board(id), cx));
@@ -943,7 +944,30 @@ impl Console {
             )
     }
 
+    fn theme_options(&self, cx: &Cx) -> Div {
+        let mut row = toolbar().child(section("화면 테마")).child(div().flex_1());
+        for (label, icon, mode, value) in [
+            ("라이트", IconName::Sun, ThemeMode::Light, "light"),
+            ("다크", IconName::Moon, ThemeMode::Dark, "dark"),
+        ] {
+            let selected = cx.theme().is_dark() == (mode == ThemeMode::Dark);
+            let button = self
+                .button(label, cx, move |s, w, c| {
+                    s.keys.recording = None;
+                    std::fs::write(s.store.root().join("theme"), value)?;
+                    forest::theme(mode, Some(w), c);
+                    Ok(())
+                })
+                .icon(icon);
+            row = row.child(if selected { button.primary() } else { button });
+        }
+        panel(cx).child(row)
+    }
+
     fn settings_view(&self, cx: &Cx) -> Div {
+        if let Some(editor) = &self.oc.editor {
+            return editor.view(self, cx);
+        }
         let mut options = self.data.data.clone();
         if let Some(map) = options.as_object_mut() {
             map.remove("shortcuts");
@@ -967,28 +991,6 @@ impl Console {
             );
             Ok(())
         });
-        let models = self.button("등록된 OC 모델 조회", cx, |s, w, c| {
-            s.keys.recording = None;
-            s.submit(
-                |store| {
-                    let value = store.query(
-                        "assistant_models",
-                        json!({"configuration":store.settings()?.opencode}),
-                    )?;
-                    let names = rows(&value).filter_map(Value::as_str).collect::<Vec<_>>();
-                    let message = format!(
-                        "OpenCode 등록 모델 {}개 · 알림에서 목록 확인\n{}",
-                        names.len(),
-                        names.join("\n")
-                    );
-                    Ok(json!({"message":message}))
-                },
-                w,
-                c,
-            );
-            Ok(())
-        });
-        let options = toolbar().child(advanced).child(models);
         let mut actions = toolbar();
         for (label, restore) in [("백업 만들기", false), ("백업 복원", true)] {
             actions = actions.child(self.button(label, cx, move |s, w, c| {
@@ -1016,12 +1018,14 @@ impl Console {
             }));
         }
         stack().gap_4()
+            .child(self.theme_options(cx))
             .child(self.oc_view(cx))
+            .child(self.search_model_options(cx))
             .child(self.capture_options(&self.data.data, cx))
             .child(self.shortcuts_view(cx))
             .child(panel(cx).child(section("백업 및 복원"))
                 .child(muted("업무 DB와 첨부 파일을 지정한 폴더에 저장합니다. 복원은 앱을 완전히 종료한 뒤 다시 열면 적용됩니다.",cx))
                 .child(actions))
-            .child(panel(cx).child(section("환경 및 OpenCode")).child(options))
+            .child(toolbar().child(advanced))
     }
 }

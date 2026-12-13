@@ -4,7 +4,6 @@ mod backup;
 mod commands;
 mod contracts;
 pub mod excel;
-mod integrations;
 mod model;
 pub mod opencode;
 mod queries;
@@ -199,7 +198,7 @@ fn queue_context(db: &Connection, task: &str) -> Result<()> {
         [task],
     )?;
     let settings = read_settings(db)?;
-    if settings.auto_context && !settings.llm_url.is_empty() && !settings.llm_model.is_empty() {
+    if settings.auto_context && settings.opencode.enabled {
         queue(db, "context", task)?;
     }
     Ok(())

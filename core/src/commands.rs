@@ -218,9 +218,7 @@ fn dispatch(db: &Connection, audit: &Audit<'_>, command: Command) -> Result<Valu
                 ensure!(indexed, "Vault document is no longer indexed");
                 source_key = format!("{}\n{source_key}", read_settings(db)?.vault);
             } else {
-                let url = read_settings(db)?.rag_url;
-                ensure!(!url.is_empty(), "RAG endpoint is not configured");
-                source_key = format!("{url}\n{source_key}");
+                source_key = opencode::rag_key(&read_settings(db)?, &source_key)?;
             }
             let resource = Resource {
                 id: id(),
@@ -240,10 +238,7 @@ fn dispatch(db: &Connection, audit: &Audit<'_>, command: Command) -> Result<Valu
         Command::RefreshContext { task: task_id } => {
             task(db, &task_id)?;
             let settings = read_settings(db)?;
-            ensure!(
-                !settings.llm_url.is_empty() && !settings.llm_model.is_empty(),
-                "LLM 주소 및 모델을 설정하세요"
-            );
+            settings.opencode.context_model()?;
             queue(db, "context", &task_id)?;
             Ok(json!({ "queued": true }))
         }
@@ -254,6 +249,7 @@ fn dispatch(db: &Connection, audit: &Audit<'_>, command: Command) -> Result<Valu
         } => decide(db, audit, &id, accept, confirmed),
         Command::SaveSettings { settings } => {
             crate::opencode::validate_executable(&settings.opencode.executable)?;
+            settings.opencode.validate_search()?;
             ensure!(
                 matches!(
                     settings.opencode.provider.as_str(),
@@ -336,8 +332,7 @@ fn dispatch(db: &Connection, audit: &Audit<'_>, command: Command) -> Result<Valu
                 queue(db, "vault", "")?;
             }
             if old.vault != settings.vault
-                || old.llm_url != settings.llm_url
-                || old.llm_model != settings.llm_model
+                || old.opencode.context_profile() != settings.opencode.context_profile()
             {
                 db.execute(
                     "UPDATE proposals SET state='SUPERSEDED' WHERE state='PENDING'",

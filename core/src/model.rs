@@ -259,6 +259,7 @@ pub enum Command {
 #[serde(default)]
 pub struct Settings {
     pub vault: String,
+    // Retained for settings/backup round trips. Only OpenCode executes requests.
     pub rag_url: String,
     pub rag_mode: RagMode,
     pub llm_url: String,
@@ -278,6 +279,11 @@ pub struct OpenCodeSettings {
     #[serde(deserialize_with = "assistant_provider")]
     pub provider: String,
     pub local_oc_model: String,
+    pub search_models: Vec<String>,
+    pub directory: String,
+    pub rag_mcp: String,
+    pub rag_tool: String,
+    pub rag_agent: String,
     pub runtime: String,
     pub executable: String,
     pub wsl_distribution: String,
@@ -306,10 +312,15 @@ impl Default for OpenCodeSettings {
             enabled: true,
             provider: "opencode".into(),
             local_oc_model: String::new(),
+            search_models: Vec::new(),
+            directory: String::new(),
+            rag_mcp: String::new(),
+            rag_tool: String::new(),
+            rag_agent: String::new(),
             runtime: "auto".into(),
             executable: String::new(),
             wsl_distribution: String::new(),
-            llama_base_url: "http://localhost:8080/v1".into(),
+            llama_base_url: String::new(),
             llama_model: String::new(),
             mail_mcp_url: String::new(),
             mail_search_tool: String::new(),
@@ -356,8 +367,8 @@ pub struct RelatedSubject {
 impl RelatedSubject {
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            matches!(self.kind.as_str(), "mail" | "messenger"),
-            "자료 종류는 mail 또는 messenger여야 합니다"
+            matches!(self.kind.as_str(), "mail" | "messenger" | "document"),
+            "자료 종류는 mail, messenger 또는 document여야 합니다"
         );
         for (value, max) in [(&self.id, 2048), (&self.title, 512), (&self.locator, 4096)] {
             ensure!(

@@ -48,19 +48,9 @@ impl Store {
                 .map_err(|_| anyhow::anyhow!("외부 RAG 검색이 진행 중입니다"))?;
             let settings = self.settings()?;
             return if name == "rag" {
-                crate::integrations::search_rag(&settings, text(&args, "q")?)
+                opencode::search_rag(&self.root, &settings, text(&args, "q")?)
             } else {
-                let id = text(&args, "id")?;
-                let id = if let Some((endpoint, remote_id)) = id.split_once('\n') {
-                    ensure!(
-                        endpoint == settings.rag_url,
-                        "RAG 자료의 원래 서버를 설정하세요"
-                    );
-                    remote_id
-                } else {
-                    id
-                };
-                crate::integrations::read_mail(&settings, id)
+                opencode::rag_document(&self.root, &settings, text(&args, "id")?)
             };
         }
         if name == "document" {

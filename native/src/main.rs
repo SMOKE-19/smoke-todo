@@ -5,6 +5,7 @@ mod detail;
 mod forest;
 #[cfg(windows)]
 mod native;
+mod oc;
 mod planning;
 #[cfg(windows)]
 mod region;
@@ -73,7 +74,7 @@ struct Console {
     search_context: Option<(String, String)>,
     suggestions: Value,
     duplicates: Value,
-    mode: String,
+    oc: oc::Search,
     keys: shortcuts::Bindings,
     detected_oc: Option<String>,
     #[cfg(windows)]
@@ -140,7 +141,7 @@ impl Console {
             search_context: None,
             suggestions: Value::Null,
             duplicates: Value::Null,
-            mode: settings.opencode.provider,
+            oc: oc::Search::new(&settings),
             keys: shortcuts::Bindings::new(settings.shortcuts),
             detected_oc: None,
             #[cfg(windows)]
@@ -257,6 +258,7 @@ impl Console {
         };
         self.cancel_search();
         self.keys.recording = None;
+        self.oc.editor = None;
         if let Some(form) = self.form.take() {
             self.pending_forms.insert(self.page.clone(), form);
         }
@@ -397,7 +399,10 @@ impl Console {
                         if matches!(s.page, Page::Settings)
                             && let Ok(settings) = s.store.settings()
                         {
-                            s.mode = settings.opencode.provider.clone();
+                            s.oc.sync(&settings);
+                            if result["oc_saved"] == true {
+                                s.oc.editor = None;
+                            }
                             s.keys.saved = settings.shortcuts.clone();
                             if let Some(path) = result["oc_path"].as_str() {
                                 s.detected_oc = Some(path.into());
@@ -419,7 +424,9 @@ impl Console {
                                 .into();
                         }
                         let _ = w;
-                        s.reload(c);
+                        if !matches!(s.page, Page::Mail(_) | Page::Search { scope: "rag", .. }) {
+                            s.reload(c);
+                        }
                     }
                     Err(e) => {
                         s.notice = e.to_string();
@@ -496,7 +503,7 @@ impl Console {
             title,
             contents: text(job, "job_contents").into(),
             selection: selection.clone(),
-            mode: Some(self.mode.clone()),
+            mode: self.oc.current().map(str::to_owned),
         };
         let token = id.clone();
         let work = cx.background_executor().spawn(async move {
@@ -674,27 +681,6 @@ impl Console {
                 Ok(())
             })));
         }
-        pane = pane.child(self.toggle("고급 · 모델 설정", true, cx));
-        if self.ui.advanced {
-            pane = pane.child(toolbar().child(self.button(
-                if self.mode == "opencode" {
-                    "OC 기본모델"
-                } else {
-                    "OC + 로컬 서빙 Qwen3.5 4B"
-                },
-                cx,
-                |s, _, _| {
-                    s.mode = if s.mode == "opencode" {
-                        "opencode_local"
-                    } else {
-                        "opencode"
-                    }
-                    .into();
-                    s.cancel_search();
-                    Ok(())
-                },
-            )));
-        }
         pane = pane.child(
             toolbar()
                 .child(
@@ -705,11 +691,14 @@ impl Console {
                     )
                     .icon(IconName::Search),
                 )
+                .child(self.model_button(cx))
                 .child(muted(
                     if self.search_id.is_some() {
                         "검색 중…"
+                    } else if !self.oc.router.is_empty() {
+                        &self.oc.router
                     } else {
-                        "선택한 자료만 초안에 연결됩니다."
+                        "메일·메신저 검색"
                     },
                     cx,
                 )),
@@ -814,8 +803,8 @@ impl Render for Console {
                     && s.search.read(c).focus_handle(c).is_focused(w)
                     && !s.search.read(c).is_composing()
                 {
-                    let scope = if let Page::Search { scope, .. } = s.page {
-                        scope
+                    let scope = if matches!(s.page, Page::Search { scope: "vault", .. }) {
+                        "vault"
                     } else {
                         "search"
                     };
