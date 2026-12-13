@@ -18,8 +18,91 @@ enum Event {
     Action(String),
     Hotkey(u32),
 }
+
+// Windows can accept RegisterHotKey for PrtSc but still send it to Snipping
+// Tool when our window is in the background. Only handle bare PrtSc while
+// that exact shortcut is registered. The callback runs on the UI thread.
+mod print_screen {
+    use super::Event;
+    use async_channel::Sender;
+    use std::{cell::RefCell, ptr::null_mut};
+    use windows_sys::Win32::{
+        Foundation::{LPARAM, LRESULT, WPARAM},
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    };
+
+    struct Shortcut {
+        tx: Sender<Event>,
+        id: u32,
+        down: bool,
+    }
+    thread_local! {
+        static KEY: RefCell<Option<Shortcut>> = const { RefCell::new(None) };
+    }
+    pub(super) struct Registration(HHOOK);
+
+    impl Registration {
+        pub(super) fn install(tx: Sender<Event>, id: u32) -> std::io::Result<Self> {
+            let hook = unsafe {
+                SetWindowsHookExW(
+                    WH_KEYBOARD_LL,
+                    Some(on_key),
+                    GetModuleHandleW(null_mut()),
+                    0,
+                )
+            };
+            if hook.is_null() {
+                return Err(std::io::Error::last_os_error());
+            }
+            KEY.set(Some(Shortcut {
+                tx,
+                id,
+                down: false,
+            }));
+            Ok(Self(hook))
+        }
+    }
+    impl Drop for Registration {
+        fn drop(&mut self) {
+            unsafe {
+                UnhookWindowsHookEx(self.0);
+            }
+            KEY.set(None);
+        }
+    }
+    unsafe extern "system" fn on_key(code: i32, msg: WPARAM, data: LPARAM) -> LRESULT {
+        if code == HC_ACTION as i32
+            && unsafe { (*(data as *const KBDLLHOOKSTRUCT)).vkCode } == u32::from(VK_SNAPSHOT)
+            && KEY.with_borrow_mut(|slot| {
+                let Some(key) = slot else { return false };
+                if matches!(msg as u32, WM_KEYUP | WM_SYSKEYUP) {
+                    return std::mem::take(&mut key.down);
+                }
+                if key.down {
+                    return true;
+                }
+                if msg as u32 != WM_KEYDOWN
+                    || [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
+                        .iter()
+                        .any(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
+                {
+                    return false;
+                }
+                key.down = key.tx.try_send(Event::Hotkey(key.id)).is_ok();
+                key.down
+            })
+        {
+            return 1;
+        }
+        unsafe { CallNextHookEx(null_mut(), code, msg, data) }
+    }
+}
+
 pub struct Shell {
     _tray: TrayIcon,
+    tx: async_channel::Sender<Event>,
+    print_screen: Option<print_screen::Registration>,
     manager: GlobalHotKeyManager,
     bindings: HashMap<u32, (HotKey, String)>,
     previous: isize,
@@ -102,14 +185,17 @@ impl Shell {
         MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
             let _ = menu_tx.try_send(Event::Action(event.id.0));
         })));
+        let hotkey_tx = tx.clone();
         GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
             if event.state == HotKeyState::Pressed {
-                let _ = tx.try_send(Event::Hotkey(event.id));
+                let _ = hotkey_tx.try_send(Event::Hotkey(event.id));
             }
         }));
         Ok((
             Self {
                 _tray: tray,
+                tx,
+                print_screen: None,
                 manager,
                 bindings: HashMap::new(),
                 previous: 0,
@@ -182,6 +268,15 @@ impl Shell {
             })();
             if let Err(e) = result {
                 errors.push(format!("{binding}: {e}"));
+            }
+        }
+        let print = HotKey::new(None, global_hotkey::hotkey::Code::PrintScreen);
+        if !self.bindings.contains_key(&print.id()) {
+            self.print_screen = None;
+        } else if self.print_screen.is_none() {
+            match print_screen::Registration::install(self.tx.clone(), print.id()) {
+                Ok(registration) => self.print_screen = Some(registration),
+                Err(e) => errors.push(format!("PrtSc 백그라운드 등록 실패: {e}")),
             }
         }
         let autostart = (|| -> Result<()> {
