@@ -2,40 +2,71 @@ use smoke_todo_core::image::DynamicImage;
 #[cfg(windows)]
 use smoke_todo_core::image::RgbaImage;
 
-pub fn capture() -> Result<DynamicImage, String> {
-    #[cfg(windows)]
-    {
-        capture_windows()
-    }
-    #[cfg(not(windows))]
-    {
-        Err("화면 캡처는 Windows에서 지원합니다".into())
-    }
+use crate::capture::{Area, Shot, last_area};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Capture {
+    Monitor,
+    Select,
+    Repeat,
 }
 
-#[cfg(windows)]
-fn capture_windows() -> Result<DynamicImage, String> {
-    use std::{ffi::c_void, mem::size_of, ptr::null_mut};
+pub fn capture(mode: Capture, root: &std::path::Path) -> anyhow::Result<Option<Shot>> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let desktop = unsafe {
+        Area {
+            left: GetSystemMetrics(SM_XVIRTUALSCREEN),
+            top: GetSystemMetrics(SM_YVIRTUALSCREEN),
+            width: GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            height: GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        }
+    };
+    let area = match mode {
+        Capture::Monitor => monitor()?,
+        Capture::Select => desktop,
+        Capture::Repeat => last_area(root, desktop)?,
+    };
+    let result = capture_windows(area, mode == Capture::Select).map_err(anyhow::Error::msg)?;
+    Ok(result.map(|(image, area)| Shot {
+        image,
+        desktop,
+        area,
+        region: mode != Capture::Monitor,
+    }))
+}
+
+fn monitor() -> anyhow::Result<Area> {
     use windows_sys::Win32::{
-        Foundation::POINT,
-        Graphics::{Dwm::DwmFlush, Gdi::*},
-        UI::WindowsAndMessaging::GetCursorPos,
+        Foundation::POINT, Graphics::Gdi::*, UI::WindowsAndMessaging::GetCursorPos,
     };
     unsafe {
-        DwmFlush();
         let mut cursor = POINT::default();
         GetCursorPos(&mut cursor);
         let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY);
         let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        if GetMonitorInfoW(monitor, &mut info) == 0 {
-            return Err("모니터를 찾을 수 없습니다".into());
-        }
-        let rect = info.rcMonitor;
-        let width = rect.right - rect.left;
-        let height = rect.bottom - rect.top;
+        anyhow::ensure!(
+            GetMonitorInfoW(monitor, &mut info) != 0,
+            "모니터를 찾을 수 없습니다"
+        );
+        let r = info.rcMonitor;
+        Ok(Area {
+            left: r.left,
+            top: r.top,
+            width: r.right - r.left,
+            height: r.bottom - r.top,
+        })
+    }
+}
+
+fn capture_windows(rect: Area, select: bool) -> Result<Option<(DynamicImage, Area)>, String> {
+    use std::{ffi::c_void, mem::size_of, ptr::null_mut};
+    use windows_sys::Win32::Graphics::{Dwm::DwmFlush, Gdi::*};
+    unsafe {
+        DwmFlush();
+        let (width, height) = (rect.width, rect.height);
         if width <= 0 || height <= 0 || i64::from(width) * i64::from(height) > 32_000_000 {
             return Err("캡처 해상도 한도를 넘었습니다".into());
         }
@@ -80,22 +111,44 @@ fn capture_windows() -> Result<DynamicImage, String> {
                     SRCCOPY | CAPTUREBLT,
                 ) != 0;
             GdiFlush();
-            let image = if copied && !pixels.is_null() {
+            let image = (|| {
+                if !copied || pixels.is_null() {
+                    return Err("Windows 화면 캡처에 실패했습니다".to_string());
+                }
+                let area = if select {
+                    let Some(chosen) = crate::region::select(memory, rect)? else {
+                        return Ok(None);
+                    };
+                    chosen
+                } else {
+                    rect
+                };
                 let byte_count = width as usize * height as usize * 4;
-                let mut rgba = std::slice::from_raw_parts(pixels.cast::<u8>(), byte_count).to_vec();
+                let source = std::slice::from_raw_parts(pixels.cast::<u8>(), byte_count);
+                let stride = width as usize * 4;
+                let offset = (area.left - rect.left) as usize * 4;
+                let row_size = area.width as usize * 4;
+                let mut rgba = Vec::with_capacity(row_size * area.height as usize);
+                for row in source
+                    .chunks_exact(stride)
+                    .skip((area.top - rect.top) as usize)
+                    .take(area.height as usize)
+                {
+                    rgba.extend_from_slice(&row[offset..offset + row_size]);
+                }
                 for pixel in rgba.chunks_exact_mut(4) {
                     pixel.swap(0, 2);
                     pixel[3] = 255;
                 }
-                RgbaImage::from_raw(width as u32, height as u32, rgba).map(DynamicImage::ImageRgba8)
-            } else {
-                None
-            };
+                let image = RgbaImage::from_raw(area.width as u32, area.height as u32, rgba)
+                    .ok_or("Windows 화면 캡처에 실패했습니다")?;
+                Ok(Some((DynamicImage::ImageRgba8(image), area)))
+            })();
             if !previous.is_null() {
                 SelectObject(memory, previous);
             }
             DeleteObject(bitmap);
-            image.ok_or_else(|| "Windows 화면 캡처에 실패했습니다".into())
+            image
         })();
         if !memory.is_null() {
             DeleteDC(memory);

@@ -1,22 +1,18 @@
 use super::*;
+use capture::Outcome;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
+use native::Capture;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tray_icon::{
     MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
     menu::{Menu, MenuEvent, MenuItem},
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, SW_HIDE, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    FindWindowW, IsIconic, IsWindowVisible, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNA,
+    SetForegroundWindow, ShowWindow,
 };
 
-const SHORTCUTS: [(&str, &str); 6] = [
-    ("todo", "Ctrl+Alt+T"),
-    ("board", "Ctrl+Alt+B"),
-    ("search", "Ctrl+Alt+F"),
-    ("capture", "Ctrl+Alt+S"),
-    ("note", "Ctrl+Alt+N"),
-    ("palette", "Ctrl+Alt+K"),
-];
+use shortcuts::{GLOBAL, Map, binding};
 
 enum Event {
     Action(String),
@@ -73,20 +69,19 @@ impl Shell {
             ("board", "업무 보드"),
             ("todo", "업무 추가"),
             ("search", "검색"),
-            ("capture", "화면 캡처"),
+            ("capture", "전체 화면 캡처"),
+            ("region", "영역 지정 캡처"),
+            ("repeat", "마지막 영역 다시 캡처"),
             ("settings", "설정"),
             ("quit", "종료"),
         ] {
             menu.append(&MenuItem::with_id(id, text, true, None))?;
         }
-        let icon = smoke_todo_core::image::load_from_memory(include_bytes!("../icons/icon.png"))?
-            .into_rgba8();
-        let (width, height) = icon.dimensions();
         let tray = TrayIconBuilder::new()
             .with_tooltip("Smoke Todo")
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)
-            .with_icon(tray_icon::Icon::from_rgba(icon.into_raw(), width, height)?)
+            .with_icon(tray_icon::Icon::from_resource(1, None)?)
             .build()?;
         let manager = GlobalHotKeyManager::new()?;
         let (tx, rx) = async_channel::unbounded();
@@ -123,25 +118,65 @@ impl Shell {
         ))
     }
 
-    pub fn apply(&mut self, settings: &smoke_todo_core::Settings) -> Vec<String> {
-        let mut errors = Vec::new();
-        for (_, (key, _)) in self.bindings.drain() {
-            if let Err(e) = self.manager.unregister(key) {
-                errors.push(e.to_string());
+    // Claim new keys before saving. Keep old registrations alive until SQLite commits.
+    pub fn reserve(&mut self, next: &Map) -> Result<()> {
+        let mut pending = HashMap::new();
+        for (name, label, _) in GLOBAL {
+            let value = binding(next, name);
+            if !value.is_empty() {
+                let key = value.parse::<HotKey>()?;
+                ensure!(
+                    pending.insert(key.id(), (key, name)).is_none(),
+                    "{label}: 중복된 단축키입니다."
+                );
             }
         }
-        for (name, default) in SHORTCUTS {
-            let binding = settings
-                .shortcuts
-                .get(name)
-                .map(String::as_str)
-                .unwrap_or(default);
+        let mut added = Vec::new();
+        for (id, (key, name)) in pending {
+            if self.bindings.contains_key(&id) {
+                continue;
+            }
+            if let Err(e) = self.manager.register(key) {
+                for (key, _) in added {
+                    let _ = self.manager.unregister(key);
+                }
+                anyhow::bail!(
+                    "{} 등록 실패 · 다른 앱에서 사용 중인지 확인하세요. {e}",
+                    binding(next, name)
+                );
+            }
+            added.push((key, name));
+        }
+        for (key, name) in added {
+            self.bindings.insert(key.id(), (key, name.into()));
+        }
+        Ok(())
+    }
+
+    pub fn release_unused(&mut self, map: &Map) {
+        self.bindings.retain(|id, (key, _)| {
+            let keep = GLOBAL.iter().any(|(name, _, _)| {
+                binding(map, name)
+                    .parse::<HotKey>()
+                    .is_ok_and(|k| k.id() == *id)
+            });
+            keep || self.manager.unregister(*key).is_err()
+        });
+    }
+
+    pub fn apply(&mut self, settings: &smoke_todo_core::Settings) -> Vec<String> {
+        let mut errors = Vec::new();
+        self.release_unused(&settings.shortcuts);
+        for (name, _, _) in GLOBAL {
+            let binding = binding(&settings.shortcuts, name);
             if binding.is_empty() {
                 continue;
             }
             let result = (|| -> Result<()> {
                 let key = binding.parse::<HotKey>()?;
-                self.manager.register(key)?;
+                if !self.bindings.contains_key(&key.id()) {
+                    self.manager.register(key)?;
+                }
                 self.bindings.insert(key.id(), (key, name.into()));
                 Ok(())
             })();
@@ -203,6 +238,12 @@ pub fn connect(entity: &Entity<Console>, w: &mut Window, cx: &mut App) {
                                 let Some((_, action)) = shell.bindings.get(&id) else {
                                     return;
                                 };
+                                if s.keys.recording.is_some() && native::foreground() == handle {
+                                    let value = binding(&s.keys.saved, action).to_owned();
+                                    s.finish_recording(value);
+                                    c.notify();
+                                    return;
+                                }
                                 action.clone()
                             }
                         };
@@ -218,6 +259,16 @@ pub fn connect(entity: &Entity<Console>, w: &mut Window, cx: &mut App) {
                         if foreground != handle {
                             shell.previous = foreground;
                         }
+                        let capture = match action.as_str() {
+                            "capture" => Some(Capture::Monitor),
+                            "region" => Some(Capture::Select),
+                            "repeat" => Some(Capture::Repeat),
+                            _ => None,
+                        };
+                        if let Some(mode) = capture {
+                            s.capture(mode, w, c);
+                            return;
+                        }
                         unsafe {
                             ShowWindow(handle as _, SW_RESTORE);
                         }
@@ -230,7 +281,7 @@ pub fn connect(entity: &Entity<Console>, w: &mut Window, cx: &mut App) {
                                 text: String::new(),
                             },
                             "settings" => Page::Settings,
-                            "note" | "capture" => Page::Captures,
+                            "note" => Page::Captures,
                             _ => Page::Board("INBOX".into()),
                         };
                         if let Err(e) = s.go(page, w, c) {
@@ -250,9 +301,6 @@ pub fn connect(entity: &Entity<Console>, w: &mut Window, cx: &mut App) {
                                 w,
                                 c,
                             );
-                        }
-                        if action == "capture" {
-                            s.capture(w, c);
                         }
                     })
                     .is_err()
@@ -330,59 +378,111 @@ impl Console {
         buttons
     }
 
-    fn capture(&mut self, w: &mut Window, cx: &mut Cx) {
-        self.ui.advanced = false;
-        self.ui.picks = Value::Null;
+    fn capture(&mut self, mode: Capture, w: &mut Window, cx: &mut Cx) {
+        let store = self.store.clone();
         let available =
             f32::from(w.viewport_size().width) - if self.ui.compact { 216. } else { 566. };
         let preview_width = available.clamp(240., 800.) as u32;
         let handle = hwnd(w);
-        unsafe {
-            ShowWindow(handle as _, SW_HIDE);
+        let visible = unsafe { IsWindowVisible(handle as _) != 0 && IsIconic(handle as _) == 0 };
+        let previous = native::foreground();
+        if visible {
+            unsafe {
+                ShowWindow(handle as _, SW_HIDE);
+            }
         }
         self.saving = true;
-        let capture = cx.background_executor().spawn(async move {
-            std::thread::sleep(std::time::Duration::from_millis(250));
-            let image = native::capture()?;
-            let thumbnail = image.thumbnail(preview_width, 480);
-            let preview_size = size(px(thumbnail.width() as f32), px(thumbnail.height() as f32));
-            let mut png = std::io::Cursor::new(Vec::new());
-            thumbnail
-                .write_to(&mut png, smoke_todo_core::image::ImageFormat::Png)
-                .map_err(|e| e.to_string())?;
-            Ok::<_, String>((image, preview_size, png.into_inner()))
+        let job = cx.background_executor().spawn(async move {
+            if visible {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            capture::take(&store, mode, preview_width)
         });
-        cx.spawn_in(w,async move |weak,cx|{
-            let image=capture.await;
-            let _=weak.update_in(cx,|s,w,c|{
-                unsafe{ShowWindow(handle as _,SW_RESTORE);}w.activate_window();s.saving=false;
-                match image{
-                    Ok((image, preview_size, png))=>{
-                        let original = (image.width(),image.height());
-                        let initial=serde_yaml_ng::to_string(&json!({"title":"화면 캡처","x":0,"y":0,"width":image.width(),"height":image.height(),"task":null,"index":true})).unwrap_or_default();
-                        s.form("미리보기에서 저장할 영역을 드래그하거나 픽셀 좌표를 입력하세요.",initial,move |store,input|{
-                            let v:Value=serde_yaml_ng::from_str(input)?;
-                            let coord=|key:&str|->Result<u32>{Ok(u32::try_from(v[key].as_u64().ok_or_else(||anyhow::anyhow!("좌표 오류: {key}"))?)?)};
-                            let (x,y,width,height)=(coord("x")?,coord("y")?,coord("width")?,coord("height")?);
-                            ensure!(width>0 && height>0 && x.checked_add(width).is_some_and(|n|n<=image.width()) && y.checked_add(height).is_some_and(|n|n<=image.height()),"캡처 영역이 잘못됐습니다");
-                            store.save_image(&key(),&image.crop_imm(x,y,width,height),text(&v,"title"),v["task"].as_str(),v["index"].as_bool().unwrap_or(true))
-                         },w,c);
+        cx.spawn_in(w, async move |weak, cx| {
+            let outcome = job.await;
+            let _ = weak.update_in(cx, |s, w, c| {
+                s.saving = false;
+                let show = match &outcome {
+                    Ok(Outcome::Cancelled) => false,
+                    Ok(Outcome::Saved(v)) => v["export_failed"] == true,
+                    _ => true,
+                };
+                if show || visible {
+                    unsafe {
+                        ShowWindow(
+                            handle as _,
+                            if !visible {
+                                SW_RESTORE
+                            } else if show || previous == handle {
+                                SW_SHOW
+                            } else {
+                                SW_SHOWNA
+                            },
+                        );
+                    }
+                }
+                if show || previous == handle {
+                    w.activate_window();
+                } else {
+                    native::restore_focus(previous);
+                }
+                match outcome {
+                    Ok(Outcome::Cancelled) => s.notice = "캡처를 취소했습니다.".into(),
+                    Ok(Outcome::Saved(v)) => {
+                        s.notice = text(&v, "message").to_owned();
+                        if matches!(s.page, Page::Captures) {
+                            s.reload(c);
+                        }
+                    }
+                    Ok(Outcome::Preview(shot, initial, png, preview_size)) => {
+                        if (s.form.is_some() && matches!(s.page, Page::Captures))
+                            || s.pending_forms.contains_key(&Page::Captures)
+                        {
+                            s.notice =
+                                "열려 있는 캡처함 입력을 저장하거나 취소한 뒤 다시 시도하세요."
+                                    .into();
+                            c.notify();
+                            return;
+                        }
+                        if let Err(e) = s.go(Page::Captures, w, c) {
+                            s.notice = e.to_string();
+                            c.notify();
+                            return;
+                        }
+                        let original = (shot.image.width(), shot.image.height());
+                        let title_text = text(&initial, "title").to_owned();
+                        s.form(
+                            "미리보기에서 저장할 영역을 드래그하거나 픽셀 좌표를 입력하세요.",
+                            serde_yaml_ng::to_string(&initial).unwrap_or_default(),
+                            move |store, input| {
+                                shot.save(store, &serde_yaml_ng::from_str(input)?, None)
+                            },
+                            w,
+                            c,
+                        );
                         let form = s.form.as_mut().unwrap();
                         let editor = form.editor.clone();
-                        let title=c.new(|c|InputState::new(w,c).default_value("화면 캡처"));
-                        c.observe(&editor,|_,_,c|c.notify()).detach();
+                        let title = c.new(|c| InputState::new(w, c).default_value(title_text));
+                        c.observe(&editor, |_, _, c| c.notify()).detach();
                         form.preview = Some(c.new(|_| CropPreview {
-                            title,task_name:String::new(),
-                            picture: Arc::new(Image::from_bytes(ImageFormat::Png,png)),
-                            size: preview_size, original, editor,
-                            origin: Default::default(), start: None, end: None, dragging:false,
+                            title,
+                            task_name: String::new(),
+                            picture: Arc::new(Image::from_bytes(ImageFormat::Png, png)),
+                            size: preview_size,
+                            original,
+                            editor,
+                            origin: Default::default(),
+                            start: None,
+                            end: None,
+                            dragging: false,
                         }));
                     }
-                    Err(e)=>s.notice=e,
+                    Err(e) => s.notice = e.to_string(),
                 }
                 c.notify();
             });
-        }).detach();
+        })
+        .detach();
     }
 
     pub fn capture_view(&self, form: &Form, preview: &Entity<CropPreview>, cx: &Cx) -> Div {
@@ -508,10 +608,23 @@ impl Console {
         }
     }
     pub fn capture_actions(&self, cx: &Cx) -> Div {
-        let mut bar = toolbar().child(self.button("화면 캡처", cx, |s, w, c| {
-            s.capture(w, c);
-            Ok(())
-        }));
+        let mut actions = toolbar();
+        for (label, id, mode) in [
+            ("영역 지정 캡처", "region", Capture::Select),
+            ("마지막 영역 다시 캡처", "repeat", Capture::Repeat),
+            ("전체 화면 캡처", "capture", Capture::Monitor),
+        ] {
+            let button = self.button(self.keys.hint(label, id), cx, move |s, w, c| {
+                s.capture(mode, w, c);
+                Ok(())
+            });
+            actions = actions.child(if mode == Capture::Select {
+                button.primary()
+            } else {
+                button
+            });
+        }
+        let mut bar = toolbar();
         for (label, kind) in [("클립보드 텍스트", "text"), ("클립보드 이미지", "image")]
         {
             bar = bar.child(self.button(label, cx, move |s, w, c| {
@@ -532,7 +645,7 @@ impl Console {
                 Ok(())
             }));
         }
-        bar.child(self.button("이미지 파일 가져오기", cx, |s, w, c| {
+        bar = bar.child(self.button("이미지 파일 가져오기", cx, |s, w, c| {
             s.form(
                 "이미지 파일 경로",
                 String::new(),
@@ -543,7 +656,8 @@ impl Console {
                 c,
             );
             Ok(())
-        }))
+        }));
+        stack().child(actions).child(bar)
     }
 }
 

@@ -65,7 +65,7 @@ impl Console {
             Page::Excel{task,id,version,full}=>return self.excel_view(task,id,version,*full,cx),
             Page::Settings=>return self.settings_view(cx),
             Page::Palette=>{
-                return pane.child(Input::new(&self.search)).child(self.button("통합 검색",cx,|s,w,c|s.go(Page::Search{scope:"search",text:s.search.read(c).value().into()},w,c)).primary()).child(self.link("업무 추가 · Ctrl+Alt+T",Page::Compose(None),cx))
+                return pane.child(Input::new(&self.search)).child(self.button("통합 검색",cx,|s,w,c|s.go(Page::Search{scope:"search",text:s.search.read(c).value().into()},w,c)).primary()).child(self.link(self.keys.hint("업무 추가","todo"),Page::Compose(None),cx))
                     .child(self.link("업무 보드",Page::Board("INBOX".into()),cx))
                     .child(self.link("캡처 및 빠른 메모",Page::Captures,cx))
                     ;
@@ -81,13 +81,13 @@ impl Console {
                     .child(self.button("외부 RAG 검색",cx,|s,w,c|s.go(Page::Search{scope:"rag",text:s.search.read(c).value().to_string()},w,c))));
             }
             Page::Board(_)=>return self.board(cx),
-            Page::Calendar(week)=>return self.calendar(*week,cx),
+            Page::Calendar(month)=>return self.calendar(*month,cx),
             Page::Tree(Some(parent))=>pane=pane.child(self.link("상위 업무",Page::Task(parent.clone()),cx)),
             Page::Projects=>pane=pane.child(self.edit("프로젝트 만들기","create_project",json!({"color":"#5ba7c9"}),"title",&json!(""),cx)),
             Page::Captures=>{
                 pane=pane.child(self.edit("빠른 메모","save_note",json!({"title":"빠른 메모","task":null}),"text",&json!(""),cx));
                 #[cfg(windows)]
-                {pane=pane.child(self.capture_actions(cx));}
+                {pane=pane.child(self.capture_actions(cx)).child(self.capture_options(&self.data.resources,cx));}
             }
             Page::Graph=>{
                 pane=pane.child(self.relationship_map(data,cx));
@@ -824,28 +824,180 @@ impl Console {
         stack().gap_4().child(actions).child(body)
     }
 
+    fn set_oc_path(store: &Store, value: &str) -> Result<Value> {
+        let mut settings = store.settings()?;
+        let path = value.trim().trim_matches('"');
+        ensure!(!path.is_empty(), "실행 파일의 전체 경로를 입력하세요.");
+        settings.opencode.executable = path.into();
+        let found = smoke_todo_core::opencode::locate(store.root(), &settings)?;
+        command(store, "save_settings", json!({"settings":settings}))?;
+        Ok(json!({"message":"OpenCode 실행 파일을 저장했습니다.", "oc_path":found}))
+    }
+
+    pub(super) fn choose_path(
+        &mut self,
+        prompt: &'static str,
+        directory: bool,
+        apply: fn(&Store, &str) -> Result<Value>,
+        w: &Window,
+        cx: &mut Cx,
+    ) {
+        self.keys.recording = None;
+        let page = self.page.clone();
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: !directory,
+            directories: directory,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        cx.spawn_in(w, async move |weak, c| {
+            let result = picker.await;
+            let _ = weak.update_in(c, |s, w, c| {
+                if s.page != page || s.saving {
+                    return;
+                }
+                match result {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(path) = paths.first() {
+                            let path = path.to_string_lossy().into_owned();
+                            s.submit(move |store| apply(store, &path), w, c);
+                        }
+                    }
+                    Ok(Err(e)) => s.notice = e.to_string(),
+                    _ => {}
+                }
+                c.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn oc_view(&self, cx: &Cx) -> Div {
+        let config = &self.data.data["opencode"];
+        let path = text(config, "executable").to_owned();
+        let current = if !path.is_empty() {
+            format!("직접 지정 · {path}")
+        } else if let Some(found) = &self.detected_oc {
+            format!("자동 탐색 · {found}")
+        } else {
+            match text(config, "runtime") {
+                "powershell" => "자동 탐색 · Windows PowerShell",
+                "wsl" => "자동 탐색 · WSL",
+                _ => "자동 탐색 · WSL 우선, 실행 환경이 없으면 Windows PowerShell",
+            }
+            .to_owned()
+        };
+        let check = self.button("경로 확인", cx, |s, w, c| {
+            s.keys.recording = None;
+            s.detected_oc = None;
+            s.submit(
+                |store| {
+                    let found =
+                        smoke_todo_core::opencode::locate(store.root(), &store.settings()?)?;
+                    Ok(json!({"message":format!("OpenCode · {found}"),"oc_path":found}))
+                },
+                w,
+                c,
+            );
+            Ok(())
+        });
+        let manual = self.button("직접 입력", cx, move |s, w, c| {
+            s.form(
+                "OpenCode 실행 파일 · Windows 또는 WSL의 전체 경로",
+                path.clone(),
+                Self::set_oc_path,
+                w,
+                c,
+            );
+            Ok(())
+        });
+        let browse = self.button("파일 선택", cx, |s, w, c| {
+            s.choose_path("OpenCode 실행 파일 선택", false, Self::set_oc_path, w, c);
+            Ok(())
+        });
+        let auto = self.button("자동 탐색으로 복원", cx, |s, w, c| {
+            s.keys.recording = None;
+            s.detected_oc = None;
+            s.submit(
+                |store| {
+                    let mut settings = store.settings()?;
+                    settings.opencode.runtime = "auto".into();
+                    settings.opencode.executable.clear();
+                    command(store, "save_settings", json!({"settings":settings}))?;
+                    Ok(json!({"message":"OpenCode 실행 시 자동으로 경로를 찾습니다."}))
+                },
+                w,
+                c,
+            );
+            Ok(())
+        });
+        panel(cx)
+            .child(section("OpenCode 실행 파일"))
+            .child(muted(current, cx))
+            .child(
+                toolbar()
+                    .child(check)
+                    .child(browse)
+                    .child(manual)
+                    .child(auto.ghost()),
+            )
+    }
+
     fn settings_view(&self, cx: &Cx) -> Div {
-        let mut pane = stack().child(self.edit(
-            "환경 설정 편집",
-            "save_settings",
-            json!({}),
-            "settings",
-            &self.data.data,
-            cx,
-        ));
-        pane=pane.child(self.button("등록된 OC 모델 조회",cx,|s,w,c|{
-            s.submit(|store|{
-                let value=store.query("assistant_models",json!({"configuration":store.settings()?.opencode}))?;
-                Ok(json!({"message": rows(&value).filter_map(Value::as_str).collect::<Vec<_>>().join("\n")}))
-            },w,c);Ok(())
-        }));
-        for (label, restore) in [
-            ("백업할 폴더", false),
-            ("복원할 백업 폴더 · 재시작 시 적용", true),
-        ] {
-            pane = pane.child(self.button(label, cx, move |s, w, c| {
+        let mut options = self.data.data.clone();
+        if let Some(map) = options.as_object_mut() {
+            map.remove("shortcuts");
+        }
+        let advanced = self.button("고급 환경 설정 · YAML", cx, move |s, w, c| {
+            s.detected_oc = None;
+            s.form(
+                "고급 환경 설정 · 단축키는 설정 화면에서 변경하세요",
+                serde_yaml_ng::to_string(&options)?,
+                |store, input| {
+                    let mut settings: Value = serde_yaml_ng::from_str(input)?;
+                    ensure!(
+                        settings.is_object() && settings.get("shortcuts").is_none(),
+                        "단축키는 설정 화면에서 변경하세요."
+                    );
+                    settings["shortcuts"] = json!(store.settings()?.shortcuts);
+                    command(store, "save_settings", json!({"settings":settings}))
+                },
+                w,
+                c,
+            );
+            Ok(())
+        });
+        let models = self.button("등록된 OC 모델 조회", cx, |s, w, c| {
+            s.keys.recording = None;
+            s.submit(
+                |store| {
+                    let value = store.query(
+                        "assistant_models",
+                        json!({"configuration":store.settings()?.opencode}),
+                    )?;
+                    let names = rows(&value).filter_map(Value::as_str).collect::<Vec<_>>();
+                    let message = format!(
+                        "OpenCode 등록 모델 {}개 · 알림에서 목록 확인\n{}",
+                        names.len(),
+                        names.join("\n")
+                    );
+                    Ok(json!({"message":message}))
+                },
+                w,
+                c,
+            );
+            Ok(())
+        });
+        let options = toolbar().child(advanced).child(models);
+        let mut actions = toolbar();
+        for (label, restore) in [("백업 만들기", false), ("백업 복원", true)] {
+            actions = actions.child(self.button(label, cx, move |s, w, c| {
                 s.form(
-                    label,
+                    if restore {
+                        "복원할 폴더 경로 · backup.json이 들어 있는 폴더"
+                    } else {
+                        "백업을 저장할 폴더 경로"
+                    },
                     String::new(),
                     move |store, input| {
                         ensure!(!input.trim().is_empty(), "폴더 경로를 입력하세요");
@@ -863,6 +1015,13 @@ impl Console {
                 Ok(())
             }));
         }
-        pane
+        stack().gap_4()
+            .child(self.oc_view(cx))
+            .child(self.capture_options(&self.data.data, cx))
+            .child(self.shortcuts_view(cx))
+            .child(panel(cx).child(section("백업 및 복원"))
+                .child(muted("업무 DB와 첨부 파일을 지정한 폴더에 저장합니다. 복원은 앱을 완전히 종료한 뒤 다시 열면 적용됩니다.",cx))
+                .child(actions))
+            .child(panel(cx).child(section("환경 및 OpenCode")).child(options))
     }
 }

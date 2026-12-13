@@ -1,12 +1,16 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod capture;
 mod detail;
 mod forest;
 #[cfg(windows)]
 mod native;
 mod planning;
 #[cfg(windows)]
+mod region;
+#[cfg(windows)]
 mod shell;
+mod shortcuts;
 mod views;
 mod workspace;
 
@@ -49,6 +53,7 @@ struct Console {
     offset: usize,
     generation: u64,
     data: Snapshot,
+    app_icon: Arc<Image>,
     image: Option<Arc<Image>>,
     loading: bool,
     saving: bool,
@@ -59,7 +64,7 @@ struct Console {
     yaml: Entity<EditorState>,
     path: Vec<usize>,
     yaml_mode: bool,
-    drafts: HashMap<Option<String>, String>,
+    drafts: HashMap<(Option<String>, Option<chrono::NaiveDate>), String>,
     form: Option<Form>,
     pending_forms: HashMap<Page, Form>,
     retry: Option<(Value, String)>,
@@ -69,6 +74,8 @@ struct Console {
     suggestions: Value,
     duplicates: Value,
     mode: String,
+    keys: shortcuts::Bindings,
+    detected_oc: Option<String>,
     #[cfg(windows)]
     shell: Option<shell::Shell>,
 }
@@ -92,10 +99,7 @@ fn command(store: &Store, op: &str, mut args: Value) -> Result<Value> {
 
 impl Console {
     fn new(store: Store, window: &mut Window, cx: &mut Cx) -> Self {
-        let mode = store
-            .settings()
-            .map(|s| s.opencode.provider)
-            .unwrap_or_else(|_| "opencode".into());
+        let settings = store.settings().unwrap_or_default();
         let mut view = Self {
             focus: cx.focus_handle(),
             ui: Default::default(),
@@ -105,6 +109,10 @@ impl Console {
             offset: 0,
             generation: 0,
             data: Snapshot::default(),
+            app_icon: Arc::new(Image::from_bytes(
+                ImageFormat::Png,
+                include_bytes!("../icons/icon.png").to_vec(),
+            )),
             image: None,
             loading: false,
             saving: false,
@@ -132,7 +140,9 @@ impl Console {
             search_context: None,
             suggestions: Value::Null,
             duplicates: Value::Null,
-            mode,
+            mode: settings.opencode.provider,
+            keys: shortcuts::Bindings::new(settings.shortcuts),
+            detected_oc: None,
             #[cfg(windows)]
             shell: None,
         };
@@ -237,9 +247,16 @@ impl Console {
             self.ui.return_page = Some(self.page.clone());
         }
         if let Page::Compose(parent) = &self.page {
-            self.drafts.insert(parent.clone(), self.source(cx)?);
+            self.drafts
+                .insert((parent.clone(), self.ui.compose_day), self.source(cx)?);
         }
+        self.ui.compose_day = match (&self.page, &page) {
+            (Page::Calendar(_), Page::Compose(None)) => self.ui.calendar_day,
+            (Page::Compose(None), Page::Compose(None)) => self.ui.compose_day,
+            _ => None,
+        };
         self.cancel_search();
+        self.keys.recording = None;
         if let Some(form) = self.form.take() {
             self.pending_forms.insert(self.page.clone(), form);
         }
@@ -265,15 +282,22 @@ impl Console {
             }
         }
         if let Page::Compose(parent) = &page {
-            let source = self.drafts.get(parent).cloned().unwrap_or_else(|| {
-                if parent.is_none()
-                    && let Some((project, _)) = &self.ui.board
-                    && project != "INBOX"
-                {
-                    return format!("{EMPTY_JOB}project_id: {}\n", json!(project));
-                }
-                EMPTY_JOB.into()
-            });
+            let source = self
+                .drafts
+                .get(&(parent.clone(), self.ui.compose_day))
+                .cloned()
+                .unwrap_or_else(|| {
+                    if let Some(day) = self.ui.compose_day {
+                        return format!("{EMPTY_JOB}scheduled_at: '{day}'\n");
+                    }
+                    if parent.is_none()
+                        && let Some((project, _)) = &self.ui.board
+                        && project != "INBOX"
+                    {
+                        return format!("{EMPTY_JOB}project_id: {}\n", json!(project));
+                    }
+                    EMPTY_JOB.into()
+                });
             self.yaml_mode = false;
             if self.set_source(source.clone(), w, cx).is_err() {
                 self.yaml_mode = true;
@@ -359,9 +383,14 @@ impl Console {
                         if let Page::Compose(parent) = &s.page
                             && let Some(id) = result["id"].as_str()
                         {
-                            s.drafts.remove(parent);
+                            s.drafts.remove(&(parent.clone(), s.ui.compose_day));
                             s.cancel_search();
-                            s.page = Page::Task(id.into());
+                            s.page = if let Some(day) = s.ui.compose_day.take() {
+                                s.focus.focus(w, c);
+                                Page::Calendar(day)
+                            } else {
+                                Page::Task(id.into())
+                            };
                             s.offset = 0;
                             s.retry = None;
                         }
@@ -369,6 +398,13 @@ impl Console {
                             && let Ok(settings) = s.store.settings()
                         {
                             s.mode = settings.opencode.provider.clone();
+                            s.keys.saved = settings.shortcuts.clone();
+                            if let Some(path) = result["oc_path"].as_str() {
+                                s.detected_oc = Some(path.into());
+                            }
+                            if result["shortcuts_saved"] == true {
+                                s.keys.draft = None;
+                            }
                             #[cfg(windows)]
                             if let Some(shell) = s.shell.as_mut() {
                                 s.notice = shell.apply(&settings).join("\n");
@@ -387,6 +423,12 @@ impl Console {
                     }
                     Err(e) => {
                         s.notice = e.to_string();
+                        #[cfg(windows)]
+                        if matches!(s.page, Page::Settings)
+                            && let Some(shell) = s.shell.as_mut()
+                        {
+                            shell.release_unused(&s.keys.saved);
+                        }
                         if matches!(s.page, Page::Board(_)) {
                             s.reload(c);
                         }
@@ -406,6 +448,7 @@ impl Console {
         w: &mut Window,
         cx: &mut Cx,
     ) {
+        self.keys.recording = None;
         let editor = cx.new(|c| TextareaState::new(w, c).rows(12).default_value(initial));
         editor.read(cx).focus_handle(cx).focus(w, cx);
         self.form = Some(Form {
@@ -559,6 +602,10 @@ impl Console {
                 let project = self.project(text(node, "project_id"));
                 let mut project_bar = toolbar()
                     .child(muted("초기 상태   ·   미분류", cx))
+                    .children(node["scheduled_at"].as_str().map(|date| {
+                        muted(format!("예정일  ·  {}", local_time(date)), cx)
+                            .text_color(cx.theme().ring)
+                    }))
                     .child(self.toggle("프로젝트", false, cx))
                     .child(if project.is_empty() {
                         "기본값".into()
@@ -651,8 +698,12 @@ impl Console {
         pane = pane.child(
             toolbar()
                 .child(
-                    self.button("관련 자료 검색 · Ctrl+1", cx, |s, _, c| s.suggest(c))
-                        .icon(IconName::Search),
+                    self.button(
+                        self.keys.hint("관련 자료 검색", "suggest"),
+                        cx,
+                        |s, _, c| s.suggest(c),
+                    )
+                    .icon(IconName::Search),
                 )
                 .child(muted(
                     if self.search_id.is_some() {
@@ -752,6 +803,12 @@ impl Render for Console {
                 if s.saving {
                     return;
                 }
+                if s.keys.recording.is_some() {
+                    s.record_shortcut(&e.keystroke);
+                    c.stop_propagation();
+                    c.notify();
+                    return;
+                }
                 if matches!(s.page, Page::Palette | Page::Search { .. })
                     && e.keystroke.key == "enter"
                     && s.search.read(c).focus_handle(c).is_focused(w)
@@ -777,17 +834,14 @@ impl Render for Console {
                     c.notify();
                     return;
                 }
-                if e.keystroke.modifiers.control && e.keystroke.key == "k" {
+                if s.keys.matches("quick", &e.keystroke) {
                     if let Err(error) = s.go(Page::Palette, w, c) {
                         s.notice = error.to_string();
                     }
                     c.stop_propagation();
                     return;
                 }
-                if matches!(s.page, Page::Compose(_))
-                    && e.keystroke.modifiers.control
-                    && e.keystroke.key == "1"
-                {
+                if matches!(s.page, Page::Compose(_)) && s.keys.matches("suggest", &e.keystroke) {
                     if let Err(error) = s.suggest(c) {
                         s.notice = error.to_string();
                     }

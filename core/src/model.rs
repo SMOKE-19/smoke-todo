@@ -251,7 +251,7 @@ pub enum Command {
         confirmed: bool,
     },
     SaveSettings {
-        settings: Settings,
+        settings: Box<Settings>,
     },
 }
 
@@ -264,6 +264,8 @@ pub struct Settings {
     pub llm_url: String,
     pub llm_model: String,
     pub auto_context: bool,
+    pub capture_auto_save: bool,
+    pub capture_folder: String,
     pub shortcuts: std::collections::BTreeMap<String, String>,
     pub autostart: bool,
     pub opencode: OpenCodeSettings,
@@ -277,6 +279,7 @@ pub struct OpenCodeSettings {
     pub provider: String,
     pub local_oc_model: String,
     pub runtime: String,
+    pub executable: String,
     pub wsl_distribution: String,
     pub llama_base_url: String,
     pub llama_model: String,
@@ -304,6 +307,7 @@ impl Default for OpenCodeSettings {
             provider: "opencode".into(),
             local_oc_model: String::new(),
             runtime: "auto".into(),
+            executable: String::new(),
             wsl_distribution: String::new(),
             llama_base_url: "http://localhost:8080/v1".into(),
             llama_model: String::new(),

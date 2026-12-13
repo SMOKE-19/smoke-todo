@@ -7303,7 +7303,7 @@ dependencies = [
 
 [[package]]
 name = "smoke-todo-gpui"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "arboard",
@@ -7311,10 +7311,12 @@ dependencies = [
  "auto-launch",
  "chrono",
  "dirs 6.0.0",
+ "embed-resource",
  "global-hotkey",
  "gpui-kit",
  "granit-parser",
  "raw-window-handle",
+ "serde",
  "serde_json",
  "serde_yaml_ng",
  "smoke-todo-core",

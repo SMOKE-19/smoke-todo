@@ -1,4 +1,5 @@
 use super::*;
+use chrono::{Datelike, Days, Local, Months, NaiveDate};
 use workspace::{PAGE, STATUSES, rows};
 
 #[derive(Clone)]
@@ -353,54 +354,250 @@ impl Console {
         self.submit(move |store| command(store, "move_task", args), w, c);
     }
 
-    pub(super) fn calendar(&self, week: i64, cx: &Cx) -> Div {
-        let start = chrono::Local::now().date_naive() + chrono::Duration::weeks(week);
-        let mut pane = stack()
+    fn date_cell(
+        &self,
+        day: NaiveDate,
+        month: NaiveDate,
+        today: NaiveDate,
+        cx: &Cx,
+    ) -> Stateful<Div> {
+        let t = cx.theme();
+        let selected = self.ui.calendar_day == Some(day);
+        let indices = self
+            .data
+            .days
+            .get(&day)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let ring = t.ring;
+        let hover = t.list_hover;
+        let color = if day == today || selected {
+            ring
+        } else if day.month() != month.month() {
+            t.muted_foreground.opacity(0.6)
+        } else {
+            t.foreground
+        };
+        let mut top = toolbar()
+            .gap_1()
+            .flex_nowrap()
             .child(
-                toolbar()
-                    .child(self.link("이전 주", Page::Calendar(week - 1), cx))
-                    .child(self.link("이번 주", Page::Calendar(0), cx))
-                    .child(self.link("다음 주", Page::Calendar(week + 1), cx)),
+                div()
+                    .text_color(color)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(day.day().to_string()),
             )
-            .child("업무를 날짜에 놓으면 수행 예정일이 변경됩니다.");
-        for i in 0..7 {
-            let day = (start + chrono::Days::new(i)).to_string();
-            let mut line = toolbar()
-                .min_h(px(52.))
-                .border_b_1()
-                .border_color(cx.theme().border)
-                .child(day.clone());
-            for card in rows(&self.data.data).take(PAGE) {
-                let local_day = |v: &Value| {
-                    v.as_str().map(|s| {
-                        chrono::DateTime::parse_from_rfc3339(s)
-                            .map(|d| d.with_timezone(&chrono::Local).date_naive().to_string())
-                            .unwrap_or_else(|_| s.into())
-                    })
-                };
-                if ["scheduled_at", "due_at"]
-                    .iter()
-                    .any(|field| local_day(&card[field]).as_ref() == Some(&day))
-                {
-                    line = line.child(self.card(card, cx));
+            .children((day == today).then(|| muted("오늘", cx).text_color(ring).flex_shrink_0()))
+            .child(div().flex_1());
+        if !indices.is_empty() {
+            top = top.child(
+                muted(format!("{}건", indices.len()), cx)
+                    .min_w_0()
+                    .truncate(),
+            );
+        }
+        if selected {
+            top = top.child(
+                div()
+                    .size(px(12.))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .border_2()
+                    .border_color(ring)
+                    .p(px(2.))
+                    .child(div().size_full().rounded_full().bg(ring)),
+            );
+        }
+        let mut cell = stack()
+            .flex_1()
+            .min_w_0()
+            .gap(px(2.))
+            .h(px(84.))
+            .p(px(6.))
+            .rounded(px(7.))
+            .border_2()
+            .border_color(if selected { ring } else { t.border })
+            .bg(if selected {
+                t.accent
+            } else if day.month() == month.month() {
+                t.secondary
+            } else {
+                t.sidebar
+            })
+            .child(top);
+        if let Some(&idx) = indices.first() {
+            let task = &self.data.data[idx];
+            let due = workspace::local_day(&task["due_at"]) == Some(day);
+            cell = cell.child(
+                muted(text(task, "title"), cx)
+                    .min_w_0()
+                    .truncate()
+                    .pl_1()
+                    .border_l_2()
+                    .border_color(if due { t.warning } else { t.info })
+                    .id("calendar-preview")
+                    .on_drag(Card(task.clone()), |card, _, _, c| c.new(|_| card.clone())),
+            );
+        }
+        if selected {
+            let add = self
+                .button("＋ 업무 추가", cx, move |s, w, c| {
+                    c.stop_propagation();
+                    s.ui.calendar_day = Some(day);
+                    s.go(Page::Compose(None), w, c)
+                })
+                .primary()
+                .w_full()
+                .h(px(23.))
+                .px_0();
+            cell = cell.child(div().flex_1()).child(
+                div().relative().w_full().child(add).with_animation(
+                    "date-add",
+                    Animation::new(std::time::Duration::from_millis(140)),
+                    |d, delta| d.top(px(3. * (1. - delta))).opacity(delta),
+                ),
+            );
+        }
+        let focus = if selected { ring } else { t.info };
+        cell.id(("date", day.num_days_from_ce() as usize))
+            .focusable()
+            .tab_index(0)
+            .cursor_pointer()
+            .hover(move |d| if selected { d } else { d.bg(hover) })
+            .focus(move |d| d.border_color(focus))
+            .drag_over::<Card>(move |d, _, _, _| d.border_color(ring).bg(hover))
+            .on_click(cx.listener(move |s, _, _, c| {
+                if !s.saving {
+                    s.ui.calendar_day = Some(day);
+                    c.notify();
                 }
+            }))
+            .on_key_down(cx.listener(move |s, e: &KeyDownEvent, _, c| {
+                if !s.saving && matches!(e.keystroke.key.as_str(), "enter" | "space") {
+                    s.ui.calendar_day = Some(day);
+                    c.stop_propagation();
+                    c.notify();
+                }
+            }))
+            .on_drop(cx.listener(move |s, drag: &Card, w, c| {
+                if s.saving {
+                    return;
+                }
+                s.focus.focus(w, c);
+                s.ui.calendar_day = Some(day);
+                let args = json!({
+                    "id": drag.0["id"],
+                    "revision": drag.0["revision"],
+                    "fields": {"scheduled_at": day}
+                });
+                s.submit(move |store| command(store, "edit_task", args), w, c);
+            }))
+    }
+
+    pub(super) fn calendar(&self, month: NaiveDate, cx: &Cx) -> Div {
+        let today = Local::now().date_naive();
+        let first = month.with_day(1).unwrap();
+        let (start, end) = workspace::month_grid(first);
+        let change = |label, target: Option<NaiveDate>| {
+            self.button(label, cx, move |s, w, c| {
+                s.ui.calendar_day = target.is_none().then_some(today);
+                s.go(Page::Calendar(target.unwrap_or(today)), w, c)
+            })
+        };
+        let controls = toolbar()
+            .child(section(format!("{}년 {}월", first.year(), first.month())))
+            .child(change("이전 달", Some(first - Months::new(1))))
+            .child(change("오늘", None))
+            .child(change("다음 달", Some(first + Months::new(1))))
+            .child(div().flex_1())
+            .child(muted("▏예정", cx).text_color(cx.theme().info))
+            .child(muted("▏마감", cx).text_color(cx.theme().warning));
+        let mut headers = div().flex().gap_1();
+        for name in ["일", "월", "화", "수", "목", "금", "토"] {
+            let color = match name {
+                "일" => cx.theme().danger,
+                "토" => cx.theme().info,
+                _ => cx.theme().muted_foreground,
+            };
+            headers = headers.child(muted(name, cx).flex_1().text_center().text_color(color));
+        }
+        let mut grid = stack().gap_1().w_full().min_w(px(700.)).child(headers);
+        for week in 0..(end - start).num_weeks() as u64 {
+            let mut line = div().flex().w_full().gap_1();
+            for column in 0..7 {
+                line = line.child(self.date_cell(
+                    start + Days::new(7 * week + column),
+                    first,
+                    today,
+                    cx,
+                ));
             }
-            pane=pane.child(line.on_drop(cx.listener(move|s,drag:&Card,w,c|{
-                let args=json!({"id":drag.0["id"],"revision":drag.0["revision"],"fields":{"scheduled_at":day}});
-                s.submit(move|store|command(store,"edit_task",args),w,c);
-            })));
+            grid = grid.child(line);
         }
-        pane = pane.child("미배정 업무");
-        for card in rows(&self.data.resources).take(PAGE) {
-            pane = pane.child(self.card(card, cx));
-        }
-        pane.child(
-            self.pager(
-                rows(&self.data.data)
-                    .count()
-                    .max(rows(&self.data.resources).count()),
+        let calendar = div()
+            .id("month-grid")
+            .min_w_0()
+            .overflow_x_scroll()
+            .child(grid);
+        let mut side = stack().gap_3();
+        if let Some(day) = self.ui.calendar_day {
+            let tasks = self
+                .data
+                .days
+                .get(&day)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let mut agenda = panel(cx).child(section(format!(
+                "{}월 {}일  ·  {}건",
+                day.month(),
+                day.day(),
+                tasks.len()
+            )));
+            if tasks.is_empty() {
+                agenda = agenda.child(muted("등록된 업무가 없습니다.", cx));
+            } else {
+                let mut list = stack()
+                    .id(("agenda", day.num_days_from_ce() as usize))
+                    .max_h(px(180.))
+                    .overflow_y_scroll();
+                for &idx in tasks {
+                    list = list.child(self.card(&self.data.data[idx], cx));
+                }
+                agenda = agenda.child(list);
+            }
+            side = side.child(agenda);
+        } else {
+            side = side.child(panel(cx).child(section("날짜 선택")).child(muted(
+                "날짜를 선택하면 그날의 업무를 보거나 추가할 수 있습니다.",
                 cx,
-            ),
-        )
+            )));
+        }
+        let mut unassigned = panel(cx)
+            .child(section("미배정 업무"))
+            .child(muted("카드를 날짜로 끌어 예정일을 정하세요.", cx));
+        let count = rows(&self.data.resources).count();
+        let mut list = stack()
+            .id("unscheduled")
+            .max_h(px(210.))
+            .overflow_y_scroll();
+        for card in rows(&self.data.resources).take(PAGE) {
+            list = list.child(self.card(card, cx));
+        }
+        if count == 0 {
+            list = list.child(muted("미배정 업무가 없습니다.", cx));
+        }
+        unassigned = unassigned.child(list).child(self.pager(count, cx));
+        side = side.child(unassigned);
+        let body = if self.ui.narrow_board {
+            stack().child(calendar).child(side)
+        } else {
+            div()
+                .flex()
+                .items_start()
+                .gap_3()
+                .child(calendar.flex_1())
+                .child(side.w(px(254.)).flex_shrink_0())
+        };
+        stack().gap_3().child(controls).child(body)
     }
 }

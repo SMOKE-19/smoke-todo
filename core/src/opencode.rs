@@ -156,13 +156,37 @@ pub fn models(root: &Path, configuration: crate::model::OpenCodeSettings) -> Res
     ))
 }
 
-fn cli_output(
-    root: &Path,
-    settings: &Settings,
-    request: &SuggestRequest,
-    cancelled: &AtomicBool,
-    list_models: bool,
-) -> Result<(String, &'static str)> {
+pub(crate) fn validate_executable(value: &str) -> Result<()> {
+    if value.is_empty() {
+        return Ok(());
+    }
+    let windows = value
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphabetic)
+        && matches!(value.as_bytes().get(1..3), Some(b":\\" | b":/"))
+        && value.rsplit_once('.').is_some_and(|(_, ext)| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "exe" | "cmd" | "bat" | "ps1"
+            )
+        });
+    ensure!(
+        value.len() <= 4096
+            && !value.chars().any(char::is_control)
+            && !value.contains('"')
+            && (windows || value.starts_with('/') && !value.starts_with("//")),
+        "Windows 실행 파일 또는 WSL 실행 파일의 절대 경로를 입력하세요."
+    );
+    Ok(())
+}
+
+struct Cli {
+    path: String,
+    wsl: bool,
+}
+
+fn staging(root: &Path) -> Result<Scratch> {
     ensure!(
         cfg!(windows),
         "OpenCode 제안은 Windows의 WSL 또는 PowerShell에서 실행합니다"
@@ -172,21 +196,30 @@ fn cli_output(
             .join(format!("opencode-{}", uuid::Uuid::new_v4())),
     );
     fs::create_dir_all(&scratch.0)?;
-    let input = scratch.0.join("request.json");
-    fs::write(
-        &input,
-        serde_json::to_vec(&serde_json::json!({
-             "job_title":request.title, "job_contents":request.contents,
-             "search_selection":request.selection,
-        }))?,
-    )?;
+    Ok(scratch)
+}
+
+/// Resolve the CLI without starting a model request or reading a task.
+pub fn locate(root: &Path, settings: &Settings) -> Result<String> {
+    let scratch = staging(root)?;
+    let cli = resolve(settings, &scratch, &AtomicBool::new(false))?;
+    Ok(format!(
+        "{} · {}",
+        if cli.wsl { "WSL" } else { "PowerShell" },
+        cli.path
+    ))
+}
+
+fn resolve(settings: &Settings, scratch: &Scratch, cancelled: &AtomicBool) -> Result<Cli> {
     let configuration = &settings.opencode;
-    let mode = request.mode.as_deref().unwrap_or(&configuration.provider);
-    ensure!(
-        matches!(mode, "opencode" | "opencode_local" | "llamacpp"),
-        "LLM 호출 방식을 확인하세요"
-    );
-    let mut use_wsl = configuration.runtime != "powershell";
+    let custom = &configuration.executable;
+    validate_executable(custom)?;
+    // An explicit path selects its own environment. Never silently substitute another CLI.
+    let mut use_wsl = if custom.is_empty() {
+        configuration.runtime != "powershell"
+    } else {
+        custom.starts_with('/')
+    };
     if use_wsl {
         let mut probe = wsl(&configuration.wsl_distribution);
         probe.args([
@@ -199,7 +232,7 @@ fn cli_output(
         ensure!(!cancelled.load(Ordering::Acquire), "검색 취소됨");
         if available.is_err() {
             ensure!(
-                configuration.runtime == "auto",
+                custom.is_empty() && configuration.runtime == "auto",
                 "WSL의 zsh 실행 환경을 찾을 수 없습니다"
             );
             use_wsl = false;
@@ -208,18 +241,88 @@ fn cli_output(
     // Auto fallback is for a missing WSL environment, never a missing OpenCode installation.
     let mut probe = if use_wsl {
         let mut command = wsl(&configuration.wsl_distribution);
-        command.args(["--exec","zsh","-lic","command -v opencode >/dev/null || { print -u2 'OpenCode (OC) is not installed in WSL'; exit 127; }"]);
+        command.args(["--exec","zsh","-lic",r#"
+            oc=$1
+            if [[ -z $oc ]]; then
+                oc=$(whence -p opencode)
+                if [[ -z $oc ]]; then
+                    for candidate in ~/.opencode/bin/opencode ~/.local/bin/opencode ~/.bun/bin/opencode; do
+                        if [[ -f $candidate && -x $candidate ]]; then oc=$candidate; break; fi
+                    done
+                fi
+            fi
+            [[ -f $oc && -x $oc ]] || { print -u2 'OpenCode not found in WSL'; exit 127; }
+            print -r -- "SMOKE_CLI:$oc"
+        "#,"smoke-todo",custom]);
         command
     } else {
         let mut command = Command::new("powershell.exe");
-        command.args(["-NoLogo","-NonInteractive","-Command","if (!(Get-Command opencode -ErrorAction SilentlyContinue)) { [Console]::Error.WriteLine('OpenCode (OC) is not installed in PowerShell'); exit 127 }"]);
+        command.env("SMOKE_OC_PATH",custom).args(["-NoLogo","-NonInteractive","-Command",r#"
+            [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+            $oc=$env:SMOKE_OC_PATH
+            if (!$oc) {
+                $oc=(Get-Command opencode -CommandType Application,ExternalScript -ErrorAction SilentlyContinue | Select-Object -First 1).Path
+                if (!$oc) {
+                    foreach ($file in @("$HOME\.opencode\bin\opencode.exe", "$env:APPDATA\npm\opencode.cmd", "$HOME\.bun\bin\opencode.exe", "$HOME\scoop\shims\opencode.exe")) {
+                        if (Test-Path -LiteralPath $file -PathType Leaf) { $oc=$file; break }
+                    }
+                }
+            }
+            if (!$oc -or !(Test-Path -LiteralPath $oc -PathType Leaf)) {
+                [Console]::Error.WriteLine('OpenCode not found in PowerShell'); exit 127
+            }
+            [Console]::WriteLine("SMOKE_CLI:$oc")
+        "#]);
         command
     };
-    execute(&mut probe, &scratch.0, cancelled, Duration::from_secs(8)).map_err(|problem| {
+    let output=execute(&mut probe, &scratch.0, cancelled, Duration::from_secs(8)).map_err(|problem| {
         anyhow::anyhow!(
-            "OpenCode(OC)가 없거나 실행할 수 없습니다. 선택한 환경에 OC를 설치하세요. {problem}"
+            "OpenCode(OC)가 없거나 실행할 수 없습니다. 설정에서 실행 파일 경로를 확인하세요. {problem}"
         )
     })?;
+    let path = output
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("SMOKE_CLI:"))
+        .filter(|value| !value.is_empty())
+        .context("OpenCode 실행 경로를 찾지 못했습니다.")?;
+    validate_executable(path)?;
+    ensure!(
+        use_wsl == path.starts_with('/'),
+        "OpenCode 실행 환경과 경로가 다릅니다."
+    );
+    Ok(Cli {
+        path: path.into(),
+        wsl: use_wsl,
+    })
+}
+
+fn cli_output(
+    root: &Path,
+    settings: &Settings,
+    request: &SuggestRequest,
+    cancelled: &AtomicBool,
+    list_models: bool,
+) -> Result<(String, &'static str)> {
+    let scratch = staging(root)?;
+    let configuration = &settings.opencode;
+    let mode = request.mode.as_deref().unwrap_or(&configuration.provider);
+    ensure!(
+        matches!(mode, "opencode" | "opencode_local" | "llamacpp"),
+        "LLM 호출 방식을 확인하세요"
+    );
+    let cli = resolve(settings, &scratch, cancelled)?;
+    let use_wsl = cli.wsl;
+    let input = scratch.0.join("request.json");
+    if !list_models {
+        fs::write(
+            &input,
+            serde_json::to_vec(&serde_json::json!({
+                 "job_title":request.title, "job_contents":request.contents,
+                 "search_selection":request.selection,
+            }))?,
+        )?;
+    }
     let model = if !list_models && (mode == "opencode_local" || mode == "llamacpp") {
         let model = configuration.local_oc_model.trim();
         ensure!(
@@ -237,13 +340,15 @@ fn cli_output(
             "--exec",
             "zsh",
             "-lic",
-            "cd ~ && exec timeout --signal=TERM --kill-after=3s 30s opencode --standalone models",
+            "cd ~ && exec timeout --signal=TERM --kill-after=3s 30s \"$1\" --standalone models",
+            "smoke-todo",
+            &cli.path,
         ]);
         "WSL · zsh"
     } else if list_models {
         command = Command::new("powershell.exe");
-        command.args(["-NoLogo","-NonInteractive","-ExecutionPolicy","Bypass","-Command",
-            "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); Set-Location $HOME; & opencode --standalone models; exit $LASTEXITCODE"]);
+        command.env("SMOKE_OC_PATH",&cli.path).args(["-NoLogo","-NonInteractive","-ExecutionPolicy","Bypass","-Command",
+            "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); Set-Location $HOME; & $env:SMOKE_OC_PATH --standalone models; exit $LASTEXITCODE"]);
         "PowerShell"
     } else if use_wsl {
         let mut convert = wsl(&configuration.wsl_distribution);
@@ -256,8 +361,8 @@ fn cli_output(
         command = wsl(&configuration.wsl_distribution);
         // Only fixed shell code is evaluated; paths and the prompt are positional arguments.
         command.args(["--exec", "zsh", "-lic",
-            "cd ~ && attachment=$1 && prompt=$2 && shift 2 && exec timeout --signal=TERM --kill-after=3s 90s opencode --standalone run --format json --archived --file \"$attachment\" \"$@\" \"$prompt\"",
-            "smoke-todo"]).arg(linux_path.trim()).arg(PROMPT);
+            "cd ~ && oc=$1 && attachment=$2 && prompt=$3 && shift 3 && exec timeout --signal=TERM --kill-after=3s 90s \"$oc\" --standalone run --format json --archived --file \"$attachment\" \"$@\" \"$prompt\"",
+            "smoke-todo"]).arg(&cli.path).arg(linux_path.trim()).arg(PROMPT);
         if let Some(model) = model {
             command.args(["--model", model]);
         }
@@ -266,7 +371,7 @@ fn cli_output(
         let script = format!(
             "$ErrorActionPreference='Stop'\n[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)\n\
              $OutputEncoding=[Console]::OutputEncoding\nSet-Location $HOME\n\
-             & opencode --standalone run --format json --archived --file '{}' {} '{}'\nexit $LASTEXITCODE\n",
+             & $env:SMOKE_OC_PATH --standalone run --format json --archived --file '{}' {} '{}'\nexit $LASTEXITCODE\n",
             input.to_string_lossy().replace('\'', "''"),
             model
                 .map(|model| format!("--model '{}'", model.replace('\'', "''")))
@@ -279,6 +384,7 @@ fn cli_output(
         );
         command = Command::new("powershell.exe");
         command
+            .env("SMOKE_OC_PATH", &cli.path)
             .args([
                 "-NoLogo",
                 "-NonInteractive",

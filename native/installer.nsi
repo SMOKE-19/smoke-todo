@@ -4,7 +4,8 @@ SetCompressor /SOLID lzma
 Name "Smoke Todo"
 OutFile "${SETUP}"
 InstallDir "$LOCALAPPDATA\Smoke Todo"
-Icon "icons\icon.ico"
+!define MUI_ICON "icons\icon.ico"
+!define MUI_UNICON "icons\icon.ico"
 !include "MUI2.nsh"
 !include "StrFunc.nsh"
 ${StrRep}
@@ -58,11 +59,12 @@ Section "Smoke Todo"
   Delete "$INSTDIR\smoke-todo.previous.exe"
   ClearErrors
   WriteUninstaller "$INSTDIR\uninstall.exe"
-  CreateShortcut "$SMPROGRAMS\Smoke Todo.lnk" "$INSTDIR\smoke-todo.exe"
+  CreateShortcut "$SMPROGRAMS\Smoke Todo.lnk" "$INSTDIR\smoke-todo.exe" "" "$INSTDIR\smoke-todo.exe" 0
   CreateShortcut "$SMPROGRAMS\Smoke Todo 업데이트.lnk" "$INSTDIR\Update-SmokeTodo.cmd"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Smoke Todo" "DisplayName" "Smoke Todo"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Smoke Todo" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" '"$INSTDIR\smoke-todo.exe",0'
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Smoke Todo" "UninstallString" '"$INSTDIR\uninstall.exe"'
   IfErrors 0 done
   failed:

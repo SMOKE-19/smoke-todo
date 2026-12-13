@@ -3,6 +3,8 @@ use workspace::rows;
 
 #[derive(Default)]
 pub(super) struct Workbench {
+    pub calendar_day: Option<chrono::NaiveDate>,
+    pub compose_day: Option<chrono::NaiveDate>,
     pub selected: Option<String>,
     pub board: Option<(String, usize)>,
     pub board_scroll: ScrollHandle,
@@ -247,7 +249,7 @@ impl Console {
         let mut list = stack()
             .gap_0()
             .child(
-                self.link("새 업무    Ctrl Alt T", Page::Compose(None), cx)
+                self.link(self.keys.hint("새 업무", "todo"), Page::Compose(None), cx)
                     .primary()
                     .icon(IconName::Plus)
                     .h(px(32.)),
@@ -255,7 +257,7 @@ impl Console {
             .child(self.nav_row(
                 Page::Palette,
                 IconName::Search,
-                "통합 검색    Ctrl K".into(),
+                self.keys.hint("통합 검색", "quick"),
                 matches!(
                     self.page,
                     Page::Palette
@@ -269,7 +271,14 @@ impl Console {
             .child(group("WORKSPACE"))
             .child(row(Page::Today, IconName::Inbox))
             .child(row(self.board_page(), IconName::LayoutDashboard))
-            .child(row(Page::Calendar(0), IconName::Calendar))
+            .child(row(
+                Page::Calendar(
+                    self.ui
+                        .calendar_day
+                        .unwrap_or_else(|| chrono::Local::now().date_naive()),
+                ),
+                IconName::Calendar,
+            ))
             .child(row(Page::Tree(None), IconName::GalleryVerticalEnd))
             .child(row(Page::Projects, IconName::Folder))
             .child(group("PROJECTS"));
@@ -316,14 +325,7 @@ impl Console {
                     .items_center()
                     .h(px(38.))
                     .font_weight(FontWeight::BOLD)
-                    .child(
-                        div()
-                            .rounded_md()
-                            .bg(t.accent)
-                            .text_color(t.ring)
-                            .px_2()
-                            .child("S"),
-                    )
+                    .child(img(self.app_icon.clone()).size(px(26.)).flex_shrink_0())
                     .child("Smoke Todo"),
             )
             .child(
@@ -392,10 +394,7 @@ impl Console {
             );
         let detail = self.page.task_id().is_some();
         let mut heading = toolbar().child(label).child(div().flex_1());
-        if matches!(
-            self.page,
-            Page::Today | Page::Board(_) | Page::Tree(_) | Page::Calendar(_)
-        ) {
+        if matches!(self.page, Page::Today | Page::Board(_) | Page::Tree(_)) {
             heading = heading.child(
                 self.link("업무 추가", Page::Compose(None), cx)
                     .primary()
@@ -468,7 +467,11 @@ impl Console {
                 .icon(IconName::Info)
             }))
             .child(muted(
-                format!("백그라운드 {}건   ·   Ctrl K  빠른 실행", self.data.queued),
+                format!(
+                    "백그라운드 {}건   ·   {}",
+                    self.data.queued,
+                    self.keys.hint("빠른 실행", "quick")
+                ),
                 cx,
             ));
         let mut body = div()

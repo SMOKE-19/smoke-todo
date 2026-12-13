@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use chrono::{Days, Local, SecondsFormat, TimeZone, Utc};
+use chrono::{Datelike, Days, Local, Months, NaiveDate, SecondsFormat, TimeZone, Utc};
 use serde_json::{Value, json};
 use smoke_todo_core::Store;
 
@@ -19,7 +19,7 @@ pub enum Page {
     Today,
     Tree(Option<String>),
     Board(String),
-    Calendar(i64),
+    Calendar(NaiveDate),
     Projects,
     Search {
         scope: &'static str,
@@ -67,6 +67,7 @@ pub fn text<'a>(value: &'a Value, key: &str) -> &'a str {
 
 #[derive(Default)]
 pub struct Snapshot {
+    pub days: std::collections::HashMap<NaiveDate, Vec<usize>>,
     pub projects: Value,
     pub task: Value,
     pub summary: Value,
@@ -79,6 +80,24 @@ pub struct Snapshot {
     pub inline_tables: Vec<(String, Option<ArcImage>, String)>,
 }
 type ArcImage = std::sync::Arc<gpui_kit::Image>;
+
+/// Whole weeks, Sunday through Saturday. The end is exclusive, like the store query.
+pub fn month_grid(day: NaiveDate) -> (NaiveDate, NaiveDate) {
+    let first = day.with_day(1).unwrap();
+    let next = first + Months::new(1);
+    let start = first - Days::new(first.weekday().num_days_from_sunday().into());
+    let end = next + Days::new(((7 - next.weekday().num_days_from_sunday()) % 7).into());
+    (start, end)
+}
+
+pub(super) fn local_day(value: &Value) -> Option<NaiveDate> {
+    let date = value.as_str()?;
+    date.parse().ok().or_else(|| {
+        chrono::DateTime::parse_from_rfc3339(date)
+            .ok()
+            .map(|d| d.with_timezone(&Local).date_naive())
+    })
+}
 
 impl Page {
     pub fn task_id(&self) -> Option<&str> {
@@ -139,13 +158,12 @@ impl Page {
         }
         result.data = match self {
             Self::Today | Self::Calendar(_) => {
-                let weeks = if let Self::Calendar(weeks) = self {
-                    *weeks
+                let (start, end) = if let Self::Calendar(month) = self {
+                    month_grid(*month)
                 } else {
-                    0
+                    let today = Local::now().date_naive();
+                    (today, today + Days::new(1))
                 };
-                let start = Local::now().date_naive() + chrono::Duration::weeks(weeks);
-                let end = start + Days::new(if matches!(self, Self::Today) { 1 } else { 7 });
                 let midnight = |day: chrono::NaiveDate| -> Result<String> {
                     let local = Local
                         .from_local_datetime(&day.and_hms_opt(0, 0, 0).unwrap())
@@ -155,17 +173,37 @@ impl Page {
                         .with_timezone(&Utc)
                         .to_rfc3339_opts(SecondsFormat::Millis, true))
                 };
-                if matches!(self, Self::Calendar(_)) {
+                let mut args = json!({"first_day":start,"last_day":end,"start":midnight(start)?,"end":midnight(end)?});
+                if matches!(self, Self::Today) {
+                    query("today", args)?
+                } else {
                     result.resources = query("unscheduled", json!({}))?;
+                    // Paging the unassigned list must not hide dates on the grid.
+                    let mut tasks = Vec::new();
+                    args["limit"] = json!(200);
+                    loop {
+                        args["offset"] = json!(tasks.len());
+                        let Value::Array(batch) = store.query("calendar", args.clone())? else {
+                            anyhow::bail!("일정 목록을 읽을 수 없습니다");
+                        };
+                        let count = batch.len();
+                        for task in batch {
+                            let scheduled = local_day(&task["scheduled_at"]);
+                            let due =
+                                local_day(&task["due_at"]).filter(|day| Some(*day) != scheduled);
+                            for day in scheduled.into_iter().chain(due) {
+                                if (start..end).contains(&day) {
+                                    result.days.entry(day).or_default().push(tasks.len());
+                                }
+                            }
+                            tasks.push(task);
+                        }
+                        if count < 200 {
+                            break;
+                        }
+                    }
+                    Value::Array(tasks)
                 }
-                query(
-                    if matches!(self, Self::Today) {
-                        "today"
-                    } else {
-                        "calendar"
-                    },
-                    json!({"first_day":start,"last_day":end,"start":midnight(start)?,"end":midnight(end)?}),
-                )?
             }
             Self::Tree(parent) => query("task_children", json!({"parent":parent}))?,
             Self::Board(project) => {
@@ -181,7 +219,10 @@ impl Page {
             Self::Projects => query("projects", json!({}))?,
             Self::Search { scope, text } => query(scope, json!({"q":text}))?,
             Self::Graph => query("graph", json!({}))?,
-            Self::Captures => query("captures", json!({}))?,
+            Self::Captures => {
+                result.resources = query("settings", json!({}))?;
+                query("captures", json!({}))?
+            }
             Self::Queue => query("status", json!({}))?,
             Self::Task(id) => {
                 result.children = query("task_children", json!({"parent":id}))?;
@@ -325,6 +366,40 @@ pub fn value_edit(source: &str, path: &[usize], title: &str, contents: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn calendar_covers_whole_weeks_across_year_and_leap_boundaries() {
+        let date = |s: &str| s.parse::<NaiveDate>().unwrap();
+        for (day, start, end) in [
+            ("2024-02-29", "2024-01-28", "2024-03-03"),
+            ("2025-03-01", "2025-02-23", "2025-04-06"),
+            ("2026-02-15", "2026-02-01", "2026-03-01"),
+            ("2026-12-31", "2026-11-29", "2027-01-03"),
+        ] {
+            assert_eq!(month_grid(date(day)), (date(start), date(end)));
+        }
+    }
+
+    #[test]
+    fn calendar_keeps_every_date_when_paging_unassigned_tasks() {
+        let root = std::env::temp_dir().join(format!("todo-month-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(root.clone()).unwrap();
+        let day = NaiveDate::from_ymd_opt(2024, 2, 29).unwrap();
+        for i in 0..201 {
+            let due = if i == 200 { "2024-03-01" } else { "2024-02-29" };
+            store
+                .command(json!({
+                    "op":"create_task","key":uuid::Uuid::new_v4(),
+                    "fields":{"title":format!("일정 {i}"),"scheduled_at":day,"due_at":due}
+                }))
+                .unwrap();
+        }
+        let data = Page::Calendar(day).load(&store, PAGE).unwrap();
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(data.days[&day].len(), 201);
+        assert_eq!(data.days[&(day + Days::new(1))].len(), 1);
+    }
+
     #[test]
     fn child_edit_preserves_root_and_legacy_title_and_rejects_aliases() {
         let source =

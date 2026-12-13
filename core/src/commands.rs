@@ -253,6 +253,7 @@ fn dispatch(db: &Connection, audit: &Audit<'_>, command: Command) -> Result<Valu
             confirmed,
         } => decide(db, audit, &id, accept, confirmed),
         Command::SaveSettings { settings } => {
+            crate::opencode::validate_executable(&settings.opencode.executable)?;
             ensure!(
                 matches!(
                     settings.opencode.provider.as_str(),
@@ -289,11 +290,26 @@ fn dispatch(db: &Connection, audit: &Audit<'_>, command: Command) -> Result<Valu
                 "Vault에는 절대 경로를 입력하세요"
             );
             ensure!(
-                settings.shortcuts.len() <= 6
+                settings.capture_folder.is_empty()
+                    || (Path::new(&settings.capture_folder).is_absolute()
+                        && !settings.capture_folder.chars().any(char::is_control)),
+                "캡처 자동 저장 폴더는 절대 경로로 지정하세요."
+            );
+            ensure!(
+                settings.shortcuts.len() <= 10
                     && settings.shortcuts.iter().all(|(key, value)| {
                         matches!(
                             key.as_str(),
-                            "todo" | "board" | "search" | "capture" | "note" | "palette"
+                            "todo"
+                                | "board"
+                                | "search"
+                                | "capture"
+                                | "region"
+                                | "repeat"
+                                | "note"
+                                | "palette"
+                                | "quick"
+                                | "suggest"
                         ) && value.len() <= 64
                     }),
                 "Invalid shortcut settings"
