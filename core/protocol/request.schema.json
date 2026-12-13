@@ -1,0 +1,18 @@
+{
+  "$schema":"https://json-schema.org/draft/2020-12/schema",
+  "type":"object","additionalProperties":false,
+  "required":["protocol_version","run_id","job_id","spec_revision_id","check_id","inputs","params","output_dir"],
+  "properties":{
+    "protocol_version":{"const":1},
+    "run_id":{"type":"string","minLength":1,"maxLength":128},
+    "job_id":{"type":"string","minLength":1,"maxLength":128},
+    "spec_revision_id":{"type":"string","minLength":1,"maxLength":128},
+    "check_id":{"type":"string","minLength":1,"maxLength":64},
+    "inputs":{"type":"object","maxProperties":32,"additionalProperties":{
+      "type":"object","additionalProperties":false,"required":["evidence_id","path","sha256"],
+      "properties":{"evidence_id":{"type":"string","maxLength":128},"path":{"type":"string","maxLength":4096},"sha256":{"type":"string","pattern":"^[a-f0-9]{64}$"}}
+    }},
+    "params":{"type":"object"},
+    "output_dir":{"type":"string","minLength":1,"maxLength":4096}
+  }
+}

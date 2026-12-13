@@ -1,0 +1,11 @@
+[workspace]
+members = ["core", "native"]
+exclude = ["legacy-web/desktop"]
+default-members = ["native"]
+resolver = "2"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true

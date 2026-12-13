@@ -1,0 +1,15 @@
+{
+  "name": "smoke-todo",
+  "version": "0.2.0",
+  "private": true,
+  "scripts": {
+    "dev": "cargo run --locked -p smoke-todo-gpui",
+    "desktop:dev": "cargo run --locked -p smoke-todo-gpui",
+    "check": "cargo check --locked --workspace",
+    "test": "cargo test --locked --workspace",
+    "build": "cargo build --locked --release -p smoke-todo-gpui",
+    "desktop:build": "node scripts/build-native.mjs",
+    "desktop:build:windows": "node scripts/build-native.mjs --windows",
+    "desktop:deliver": "node scripts/deliver-installer.mjs"
+  }
+}

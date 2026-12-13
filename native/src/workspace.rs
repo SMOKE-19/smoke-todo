@@ -1,0 +1,308 @@
+use anyhow::{Context, Result, ensure};
+use chrono::{Days, Local, SecondsFormat, TimeZone, Utc};
+use serde_json::{Value, json};
+use smoke_todo_core::Store;
+
+pub const PAGE: usize = 30;
+pub const STATUSES: &[&str] = &[
+    "INBOX",
+    "TODO",
+    "IN_PROGRESS",
+    "WAITING",
+    "DONE",
+    "CANCELLED",
+    "ARCHIVED",
+];
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub enum Page {
+    Today,
+    Tree(Option<String>),
+    Board(String),
+    Calendar(i64),
+    Projects,
+    Search {
+        scope: &'static str,
+        text: String,
+    },
+    Captures,
+    Graph,
+    Queue,
+    Task(String),
+    Resource(String),
+    Document(String),
+    Mail(String),
+    Excel {
+        task: Option<String>,
+        id: String,
+        version: Option<String>,
+        full: bool,
+    },
+    Contract(String),
+    Spec {
+        task: String,
+        id: String,
+    },
+    History(String),
+    TaskTab {
+        id: String,
+        tab: &'static str,
+    },
+    Run {
+        id: String,
+        task: String,
+    },
+    Palette,
+    Settings,
+    Compose(Option<String>),
+}
+
+pub fn rows(value: &Value) -> impl Iterator<Item = &Value> {
+    value.as_array().into_iter().flatten()
+}
+
+pub fn text<'a>(value: &'a Value, key: &str) -> &'a str {
+    value[key].as_str().unwrap_or("")
+}
+
+#[derive(Default)]
+pub struct Snapshot {
+    pub data: Value,
+    pub resources: Value,
+    pub tables: Value,
+    pub image: Option<Vec<u8>>,
+    pub inline_tables: Vec<(String, Option<ArcImage>, String)>,
+}
+type ArcImage = std::sync::Arc<gpui_kit::Image>;
+
+impl Page {
+    pub fn title(&self) -> &'static str {
+        match self {
+            Self::Today => "오늘의 업무",
+            Self::Tree(_) => "업무 트리",
+            Self::Board(_) => "업무 보드",
+            Self::Calendar(_) => "캘린더",
+            Self::Projects => "프로젝트",
+            Self::Search { scope: "vault", .. } => "Vault",
+            Self::Search { .. } => "통합 검색",
+            Self::Captures => "캡처함",
+            Self::Graph => "관계 그래프",
+            Self::Queue => "작업 상태",
+            Self::Task(_) => "업무 상세",
+            Self::Resource(_) | Self::Document(_) | Self::Mail(_) => "자료 상세",
+            Self::Excel { .. } => "Excel 표",
+            Self::Contract(_) => "명세 및 검증",
+            Self::Spec { .. } => "명세 버전 상세",
+            Self::History(_) => "업무 이력",
+            Self::Settings => "설정",
+            Self::Compose(_) => "업무 추가",
+            Self::TaskTab { tab, .. } => tab,
+            Self::Run { .. } => "검증 실행 상세",
+            Self::Palette => "빠른 실행",
+        }
+    }
+
+    pub fn load(&self, store: &Store, offset: usize) -> Result<Snapshot> {
+        let query = |name: &str, mut args: Value| {
+            args["limit"] = json!(PAGE + 1);
+            args["offset"] = json!(offset);
+            store.query(name, args)
+        };
+        let mut result = Snapshot::default();
+        result.data = match self {
+            Self::Today | Self::Calendar(_) => {
+                let weeks = if let Self::Calendar(weeks) = self {
+                    *weeks
+                } else {
+                    0
+                };
+                let start = Local::now().date_naive() + chrono::Duration::weeks(weeks);
+                let end = start + Days::new(if matches!(self, Self::Today) { 1 } else { 7 });
+                let midnight = |day: chrono::NaiveDate| -> Result<String> {
+                    let local = Local
+                        .from_local_datetime(&day.and_hms_opt(0, 0, 0).unwrap())
+                        .earliest()
+                        .context("날짜 범위 오류")?;
+                    Ok(local
+                        .with_timezone(&Utc)
+                        .to_rfc3339_opts(SecondsFormat::Millis, true))
+                };
+                if matches!(self, Self::Calendar(_)) {
+                    result.resources = query("unscheduled", json!({}))?;
+                }
+                query(
+                    if matches!(self, Self::Today) {
+                        "today"
+                    } else {
+                        "calendar"
+                    },
+                    json!({"first_day":start,"last_day":end,"start":midnight(start)?,"end":midnight(end)?}),
+                )?
+            }
+            Self::Tree(parent) => query("task_children", json!({"parent":parent}))?,
+            Self::Board(project) => {
+                let mut columns = json!({});
+                for status in STATUSES {
+                    columns[*status] = query(
+                        "board",
+                        json!({"status":status,"project":if project=="INBOX"{None}else{Some(project)}}),
+                    )?;
+                }
+                columns
+            }
+            Self::Projects => query("projects", json!({}))?,
+            Self::Search { scope, text } => query(scope, json!({"q":text}))?,
+            Self::Graph => query("graph", json!({}))?,
+            Self::Captures => query("captures", json!({}))?,
+            Self::Queue => query("status", json!({}))?,
+            Self::Task(id) => {
+                result.resources = query("resources", json!({"id":id}))?;
+                result.tables = query("excel_list", json!({"task":id}))?;
+                for table in rows(&result.tables).take(4) {
+                    let asset = text(table, "id");
+                    let detail = store.query("excel_detail", json!({"id":asset,"limit":1}))?;
+                    let thumbnail = if detail["has_image"] == true {
+                        Some(std::sync::Arc::new(gpui_kit::Image::from_bytes(
+                            gpui_kit::ImageFormat::Png,
+                            store.excel_thumbnail(asset, detail["version_id"].as_str())?,
+                        )))
+                    } else {
+                        None
+                    };
+                    let preview = rows(&detail["rows"])
+                        .take(5)
+                        .map(|r| {
+                            rows(r)
+                                .take(8)
+                                .map(|c| text(c, "text"))
+                                .collect::<Vec<_>>()
+                                .join(" │ ")
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    result
+                        .inline_tables
+                        .push((asset.into(), thumbnail, preview));
+                }
+                query("task", json!({"id":id}))?
+            }
+            Self::Resource(id) => {
+                let resource = query("resource", json!({"id":id}))?;
+                if resource["resource_type"] == "IMAGE" {
+                    result.image = Some(store.asset(id, true)?);
+                } else if resource["source_type"] == "EXCEL" {
+                    let detail = store.query("excel_detail", json!({"id":id,"limit":1}))?;
+                    if detail["has_image"] == true {
+                        result.image =
+                            Some(store.excel_thumbnail(id, detail["version_id"].as_str())?);
+                    } else {
+                        result.tables = detail["rows"].clone();
+                    }
+                }
+                resource
+            }
+            Self::Document(path) => query("document", json!({"path":path}))?,
+            Self::Mail(id) => query("rag_document", json!({"id":id}))?,
+            Self::Excel {
+                id, version, full, ..
+            } => {
+                let detail = query("excel_detail", json!({"id":id,"version":version}))?;
+                if detail["has_image"] == true {
+                    let selected = detail["version_id"].as_str();
+                    result.image = Some(if *full {
+                        store.excel_image(id, selected)?
+                    } else {
+                        store.excel_thumbnail(id, selected)?
+                    });
+                }
+                detail
+            }
+            Self::Contract(id) => {
+                result.resources = store.query("contract_plugins", json!({"limit":100}))?;
+                query("contract_detail", json!({"id":id}))?
+            }
+            Self::Spec { task, id } => query("contract_spec", json!({"task":task,"id":id}))?,
+            Self::History(id) => query("timeline", json!({"id":id}))?,
+            Self::TaskTab { id, tab } => query(
+                match *tab {
+                    "관계" => "relations",
+                    "컨텍스트" => "context",
+                    "제안" => "proposals",
+                    _ => "resources",
+                },
+                json!({"id":id}),
+            )?,
+            Self::Run { id, .. } => query("contract_run", json!({"id":id}))?,
+            Self::Settings => query("settings", json!({}))?,
+            Self::Compose(_) | Self::Palette => Value::Null,
+        };
+        Ok(result)
+    }
+}
+
+pub const EMPTY_JOB: &str = "job_title: ''\njob_contents: ''\nrelated_subjects: []\nsub_jobs: []\n";
+
+pub fn parse_job(source: &str) -> Result<Value> {
+    ensure!(source.len() <= 200_000, "YAML은 최대 200KB입니다");
+    for item in granit_parser::Parser::new_from_str(source) {
+        let (event, _) = item.map_err(|e| anyhow::anyhow!("{e}"))?;
+        ensure!(
+            !matches!(event, granit_parser::Event::Alias(_)),
+            "업무 YAML에는 별칭을 사용할 수 없습니다"
+        );
+    }
+    // Mapping deserialization rejects duplicate keys before converting into JSON.
+    let yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(source)?;
+    let job = serde_json::to_value(yaml)?;
+    ensure!(job.is_object(), "업무는 YAML 맵이어야 합니다");
+    ensure!(
+        !(job.get("job_title").is_some() && job.get("job_tilte").is_some()),
+        "job_title과 job_tilte를 함께 사용할 수 없습니다"
+    );
+    Ok(job)
+}
+
+pub fn job_node<'a>(mut job: &'a mut Value, path: &[usize]) -> Result<&'a mut Value> {
+    for &index in path {
+        job = job
+            .get_mut("sub_jobs")
+            .and_then(|v| v.get_mut(index))
+            .context("선택한 하위 업무가 없습니다")?;
+    }
+    ensure!(job.is_object(), "선택한 업무는 맵이어야 합니다");
+    Ok(job)
+}
+
+pub fn value_edit(source: &str, path: &[usize], title: &str, contents: &str) -> Result<String> {
+    let mut job = parse_job(source)?;
+    let node = job_node(&mut job, path)?;
+    let key = if node.get("job_tilte").is_some() {
+        "job_tilte"
+    } else {
+        "job_title"
+    };
+    if text(node, key) == title && text(node, "job_contents") == contents {
+        return Ok(source.into());
+    }
+    node[key] = json!(title);
+    node["job_contents"] = json!(contents);
+    Ok(serde_yaml_ng::to_string(&job)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn child_edit_preserves_root_and_legacy_title_and_rejects_aliases() {
+        let source =
+            "job_title: root\nsub_jobs:\n  - job_tilte: child\n    lifecycle: persistent\n";
+        let result = parse_job(&value_edit(source, &[0], "하위", "수정").unwrap()).unwrap();
+        assert_eq!(result["job_title"], "root");
+        assert_eq!(
+            result["sub_jobs"][0],
+            json!({"job_tilte":"하위","job_contents":"수정","lifecycle":"persistent"})
+        );
+        assert!(parse_job("job_title: &a demo\njob_contents: *a").is_err());
+        assert!(parse_job("job_title: a\njob_title: b").is_err());
+    }
+}
