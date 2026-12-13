@@ -2,7 +2,7 @@ use super::*;
 use workspace::{PAGE, rows};
 
 impl Console {
-    fn operation(
+    pub(super) fn operation(
         &self,
         label: impl Into<String>,
         op: &'static str,
@@ -16,7 +16,7 @@ impl Console {
         })
     }
 
-    fn edit(
+    pub(super) fn edit(
         &self,
         label: &'static str,
         op: &'static str,
@@ -60,15 +60,15 @@ impl Console {
         match &self.page {
             Page::Task(id)=>return self.task_view(id,data,cx),
             Page::Contract(id)=>return self.contract_view(id,data,cx),
-            Page::Spec{task,id}=>return pane.child(self.link("명세 및 검증",Page::Contract(task.clone()),cx))
-                .child(id.clone()).child(serde_yaml_ng::to_string(data).unwrap_or_default()),
+            Page::Spec{task,..}=>return pane.child(self.link("명세 및 검증",Page::Contract(task.clone()),cx))
+                .child(serde_yaml_ng::to_string(data).unwrap_or_default()),
             Page::Excel{task,id,version,full}=>return self.excel_view(task,id,version,*full,cx),
             Page::Settings=>return self.settings_view(cx),
             Page::Palette=>{
-                return pane.child(self.link("업무 추가 · Ctrl+Alt+T",Page::Compose(None),cx))
+                return pane.child(Input::new(&self.search)).child(self.button("통합 검색",cx,|s,w,c|s.go(Page::Search{scope:"search",text:s.search.read(c).value().into()},w,c)).primary()).child(self.link("업무 추가 · Ctrl+Alt+T",Page::Compose(None),cx))
                     .child(self.link("업무 보드",Page::Board("INBOX".into()),cx))
                     .child(self.link("캡처 및 빠른 메모",Page::Captures,cx))
-                    .child(self.link("통합 검색",Page::Search{scope:"search",text:String::new()},cx));
+                    ;
             }
             Page::TaskTab{id,tab}=>return self.task_tab(id,tab,data,cx),
             Page::Run{task,..}=>return pane.child(self.link("검증 이력",Page::Contract(task.clone()),cx))
@@ -109,7 +109,7 @@ impl Console {
             }
             Page::History(id)=>{
                 pane=pane.child(self.link("업무로 돌아가기",Page::Task(id.clone()),cx));
-                for event in rows(data).take(PAGE){pane=pane.child(format!("{} · {} · r{}",text(event,"occurred_at"),text(event,"event_type"),event["new_revision"]));}
+                for event in rows(data).take(PAGE){pane=pane.child(format!("{} · {} · r{}",local_time(text(event,"occurred_at")),display(text(event,"event_type")),event["new_revision"]));}
                 return pane.child(self.pager(rows(data).count(),cx));
             }
             Page::Resource(id)=>{
@@ -143,11 +143,25 @@ impl Console {
                 _ => Page::Task(id.clone()),
             };
             let mut line = toolbar()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .py_1()
                 .child(self.link(text(row, "title"), page, cx))
-                .child(text(row, "status").to_owned());
+                .child(display(text(row, "status")).to_owned());
             for field in ["scheduled_at", "due_at"] {
                 if let Some(date) = row[field].as_str() {
-                    line = line.child(date.to_owned());
+                    line = line.child(muted(
+                        format!(
+                            "{} {}",
+                            if field == "due_at" {
+                                "마감"
+                            } else {
+                                "예정"
+                            },
+                            local_time(date)
+                        ),
+                        cx,
+                    ));
                 }
             }
             if row["children"].as_u64().unwrap_or(0) > 0 {
@@ -187,7 +201,7 @@ impl Console {
         bar
     }
 
-    fn task_view(&self, id: &str, data: &Value, cx: &Cx) -> Div {
+    pub(super) fn edit_task(&self, id: &str, data: &Value, cx: &Cx) -> Button {
         let args = json!({"id":id,"revision":data["revision"]});
         let mut fields = json!({});
         for key in [
@@ -207,64 +221,54 @@ impl Console {
         ] {
             fields[key] = data[key].clone();
         }
-        let mut pane = stack()
-            .child(div().text_xl().child(text(data, "title").to_owned()))
-            .child(text(data, "description").to_owned())
-            .child(format!(
-                "{} · {} · r{} · {}",
-                text(data, "status"),
-                text(data, "lifecycle"),
-                data["revision"],
-                id
-            ))
-            .child(
-                toolbar()
-                    .child(self.edit(
-                        "업무 편집",
-                        "edit_task",
-                        args.clone(),
-                        "fields",
-                        &fields,
-                        cx,
-                    ))
-                    .child(self.link("하위 업무 추가", Page::Compose(Some(id.into())), cx))
-                    .child(self.link("하위 업무 목록", Page::Tree(Some(id.into())), cx))
-                    .child(self.link("명세 및 검증", Page::Contract(id.into()), cx))
-                    .child(self.link("변경 이력", Page::History(id.into()), cx)),
-            );
-        pane = pane.child(self.edit(
-            "다른 업무로 병합 · 대상 ID",
-            "merge_task",
-            args.clone(),
-            "into",
-            &json!(""),
-            cx,
-        ));
-        let transitions: &[&str] = match text(data, "status") {
-            "INBOX" => &["TODO", "IN_PROGRESS", "CANCELLED"],
-            "TODO" => &["IN_PROGRESS", "WAITING", "CANCELLED"],
-            "WAITING" => &["TODO", "IN_PROGRESS", "DONE", "CANCELLED"],
-            "IN_PROGRESS" => &["TODO", "WAITING", "DONE", "CANCELLED"],
-            "DONE" => &["IN_PROGRESS", "ARCHIVED"],
-            "CANCELLED" => &["TODO", "ARCHIVED"],
-            _ => &[],
-        };
-        let mut moves = toolbar();
-        for status in transitions.iter().copied().chain(
-            data["archived_from"]
-                .as_str()
-                .filter(|_| data["status"] == "ARCHIVED"),
-        ) {
-            let mut req = args.clone();
-            req["status"] = json!(status);
-            moves = moves.child(self.operation(format!("→ {status}"), "move_task", req, cx));
+        self.edit("업무 편집", "edit_task", args, "fields", &fields, cx)
+            .icon(IconName::FileText)
+    }
+    fn task_view(&self, id: &str, data: &Value, cx: &Cx) -> Div {
+        let mut pane = stack().gap_3();
+        for (label, field) in [
+            ("업무 목적", "objective"),
+            ("내용", "description"),
+            ("다음 행동", "next_action"),
+        ] {
+            if !text(data, field).is_empty() {
+                pane = pane
+                    .child(section(label))
+                    .child(text(data, field).to_owned());
+            }
         }
-        pane = pane.child(moves).child("연결 자료");
-        let mut tabs = toolbar();
-        for tab in ["자료", "관계", "컨텍스트", "제안"] {
-            tabs = tabs.child(self.link(tab, Page::TaskTab { id: id.into(), tab }, cx));
+        if rows(&data["completion_criteria"]).count() > 0 {
+            pane = pane.child(section("완료 기준 · 수행 기록"));
+            for item in rows(&data["completion_criteria"]) {
+                pane = pane.child(format!(
+                    "{}  {}",
+                    if item["done"] == true { "✓" } else { "○" },
+                    text(item, "text")
+                ));
+            }
         }
-        pane = pane.child(tabs);
+        pane = pane.child(
+            toolbar()
+                .child(section("하위 업무"))
+                .child(div().flex_1())
+                .child(
+                    self.link("하위 업무 추가", Page::Compose(Some(id.into())), cx)
+                        .ghost()
+                        .icon(IconName::Plus),
+                ),
+        );
+        for child in rows(&self.data.children).take(4) {
+            pane = pane.child(self.link(
+                format!(
+                    "{}   ·   {}",
+                    display(text(child, "status")),
+                    text(child, "title")
+                ),
+                Page::Task(text(child, "id").into()),
+                cx,
+            ));
+        }
+        pane = pane.child(section("연결 자료"));
         #[cfg(windows)]
         {
             pane = pane.child(self.paste_button(id, None, cx));
@@ -300,11 +304,47 @@ impl Console {
                 cx,
             ));
         }
-        pane.child(self.operation("컨텍스트 갱신", "refresh_context", json!({"task":id}), cx))
+        if rows(&self.data.resources).next().is_none() {
+            pane = pane.child(muted("연결한 자료가 없습니다.", cx));
+        }
+        pane.child(
+            toolbar().child(
+                self.operation("컨텍스트 갱신", "refresh_context", json!({"task":id}), cx)
+                    .ghost(),
+            ),
+        )
     }
 
     fn task_tab(&self, id: &str, tab: &str, data: &Value, cx: &Cx) -> Div {
-        let mut pane = stack().child(self.link("업무 상세", Page::Task(id.into()), cx));
+        let mut pane = stack();
+        if tab == "하위 업무" {
+            pane = pane.child(self.link("하위 업무 추가", Page::Compose(Some(id.into())), cx));
+            for child in rows(data).take(PAGE) {
+                pane = pane.child(self.link(
+                    format!(
+                        "{} · {}",
+                        display(text(child, "status")),
+                        text(child, "title")
+                    ),
+                    Page::Task(text(child, "id").into()),
+                    cx,
+                ));
+            }
+            return pane.child(self.pager(rows(data).count(), cx));
+        }
+        let mut tabs = toolbar();
+        for name in ["자료", "관계", "컨텍스트", "제안"] {
+            let btn = self.link(
+                name,
+                Page::TaskTab {
+                    id: id.into(),
+                    tab: name,
+                },
+                cx,
+            );
+            tabs = tabs.child(if tab == name { btn } else { btn.ghost() });
+        }
+        pane = pane.child(tabs);
         match tab {
             "관계" => {
                 for (label, kind) in [
@@ -328,7 +368,7 @@ impl Console {
                         "{} → {} · {}",
                         text(edge, "from_title"),
                         text(edge, "to_title"),
-                        text(edge, "kind")
+                        display(text(edge, "kind"))
                     ));
                 }
             }
@@ -395,22 +435,102 @@ impl Console {
         let active = &data["spec_id"];
         let args = json!({"task":id,"expected_spec":active});
         let mut pane = stack()
-            .child(self.link("업무 상세", Page::Task(id.into()), cx))
-            .child(format!(
-                "채택 명세 {} · 필수 미완료 하위 업무 {}",
-                active, data["pending_children"]
-            ))
-            .child(self.edit(
-                "새 명세 버전 저장",
-                "contract_publish_spec",
-                args.clone(),
-                "specification",
-                &data["specification"],
+            .gap_3()
+            .child(section("검증 요약"))
+            .child(muted(
+                format!(
+                    "채택 명세 v{}   ·   미완료 필수 하위 업무 {}건   ·   조건별 최근 유효 판정",
+                    data["number"], data["pending_children"]
+                ),
                 cx,
-            ));
-        for revision in rows(&data["revisions"]) {
-            pane = pane.child(self.link(
-                format!("v{} 명세 보기", revision["number"]),
+            ))
+            .child(self.verdicts(data, false, cx))
+            .child(section("검증 조건"));
+        if rows(&data["checks"]).next().is_none() {
+            pane = pane.child(muted("채택 명세에 검증 조건이 없습니다.", cx));
+        }
+        for check in rows(&data["checks"]) {
+            let run = &check["run"];
+            let cid = text(check, "check_id");
+            let result = detail::outcome(run);
+            let evidence = rows(&check["inputs"])
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut bar = toolbar()
+                .child(
+                    div()
+                        .min_w(px(140.))
+                        .flex_1()
+                        .child(text(check, "description").to_owned())
+                        .child(muted(cid, cx)),
+                )
+                .child(muted(result.clone(), cx).text_color(detail::verdict_color(&result, cx)))
+                .child(muted(local_time(text(run, "time")), cx));
+            if matches!(text(run, "state"), "running" | "queued") {
+                bar = bar.child(self.operation(
+                    "실행 취소",
+                    "contract_cancel_run",
+                    json!({"run_id":run["id"]}),
+                    cx,
+                ));
+            } else if check["configured"] == true {
+                bar = bar.child(
+                    self.operation(
+                        "실행",
+                        "contract_run_check",
+                        json!({"task":id,"expected_spec":active,"check_id":cid}),
+                        cx,
+                    )
+                    .icon(IconName::Play),
+                );
+            } else {
+                bar = bar.child(muted("검증기 미연결", cx));
+            }
+            if let Some(rid) = run["id"].as_str() {
+                bar = bar.child(
+                    self.link(
+                        "상세",
+                        Page::Run {
+                            task: id.into(),
+                            id: rid.into(),
+                        },
+                        cx,
+                    )
+                    .ghost(),
+                );
+            }
+            pane = pane.child(panel(cx).child(bar).child(muted(
+                format!(
+                    "입력 증거   ·   {}",
+                    if evidence.is_empty() {
+                        "미지정"
+                    } else {
+                        &evidence
+                    }
+                ),
+                cx,
+            )));
+        }
+        pane = pane.child(section("명세 버전")).child(self.edit(
+            "새 명세 버전 저장",
+            "contract_publish_spec",
+            args.clone(),
+            "specification",
+            &data["specification"],
+            cx,
+        ));
+        for revision in rows(&data["revisions"]).take(PAGE) {
+            let mut row = toolbar().child(self.link(
+                format!(
+                    "v{} {} · 보기",
+                    revision["number"],
+                    if revision["id"] == *active {
+                        "채택됨"
+                    } else {
+                        "미채택"
+                    }
+                ),
                 Page::Spec {
                     task: id.into(),
                     id: text(revision, "id").into(),
@@ -418,110 +538,47 @@ impl Console {
                 cx,
             ));
             if revision["id"] != *active {
-                pane = pane.child(self.operation(
+                row = row.child(self.operation(
                     format!(
                         "v{} 채택 · {}",
                         revision["number"],
-                        text(revision, "created_at")
+                        local_time(text(revision, "created_at"))
                     ),
                     "contract_adopt_spec",
                     json!({"task":id,"expected_spec":active,"spec_id":revision["id"]}),
                     cx,
                 ));
             }
+            pane = pane.child(row);
         }
-        for check in rows(&data["checks"]) {
-            let run = &check["run"];
-            let check_id = text(check, "check_id");
-            let mut bar = toolbar().child(format!(
-                "{check_id} · {} {}",
-                text(run, "state"),
-                text(run, "verdict")
-            ));
-            if matches!(text(run, "state"), "running" | "queued") {
-                bar = bar.child(self.operation(
-                    "검증 취소",
-                    "contract_cancel_run",
-                    json!({"run_id":run["id"]}),
-                    cx,
-                ));
-            } else if check["configured"] == true {
-                bar = bar.child(self.operation(
-                    format!("{check_id} 실행"),
-                    "contract_run_check",
-                    json!({"task":id,"expected_spec":active,"check_id":check_id}),
-                    cx,
-                ));
-            }
-            pane = pane.child(bar);
-        }
-        pane = pane
-            .child(self.edit(
-                "증거 파일 경로 추가",
-                "contract_add_evidence",
-                json!({"task":id,"role":"deliverable"}),
-                "path",
-                &json!(""),
-                cx,
-            ))
-            .child(self.edit(
-                "검증기 폴더 등록",
-                "contract_register_plugin",
-                json!({}),
-                "directory",
-                &json!(""),
-                cx,
-            ))
-            .child(text(&data["workspace"], "directory").to_owned());
-        pane = pane.child(self.button("검증기 예제 생성", cx, |s, w, c| {
-            s.form(
-                "새 플러그인 폴더와 Python 실행 파일",
-                "directory: ''\ninterpreter: ''\n".into(),
-                |store, input| {
-                    let v: Value = serde_yaml_ng::from_str(input)?;
-                    command(
-                        store,
-                        "contract_init_plugin",
-                        json!({"directory":v["directory"],"interpreter":v["interpreter"]}),
-                    )
-                },
-                w,
-                c,
+        pane = pane.child(section("증거 및 실행 이력"));
+        for ev in rows(&data["evidence"]).take(PAGE) {
+            let key = text(ev, "id").to_owned();
+            pane = pane.child(
+                toolbar()
+                    .child(text(ev, "name").to_owned())
+                    .child(muted(format!("{} B", ev["size"]), cx))
+                    .child(
+                        self.button("증거 ID 복사", cx, move |_, _, c| {
+                            c.write_to_clipboard(ClipboardItem::new_string(key.clone()));
+                            Ok(())
+                        })
+                        .ghost(),
+                    ),
             );
-            Ok(())
-        }));
-        for plugin in rows(&self.data.resources) {
-            pane = pane.child(format!(
-                "검증기: {} · {}",
-                text(plugin, "id"),
-                text(plugin, "version")
-            ));
         }
-        for evidence in rows(&data["evidence"]) {
-            pane = pane.child(format!(
-                "증거: {} · {} · {}",
-                text(evidence, "role"),
-                text(evidence, "name"),
-                text(evidence, "id")
-            ));
-        }
-        for (label, op) in [
-            ("작업 폴더 준비", "contract_open_workspace"),
-            ("파일 수정안 가져오기", "contract_import_workspace"),
-            ("체크포인트 저장", "contract_checkpoint_workspace"),
-            ("완료 작업 폴더 보관", "contract_archive_workspace"),
-        ] {
-            pane = pane.child(self.operation(label, op, args.clone(), cx));
-        }
-        for run in rows(&data["runs"]) {
+        for run in rows(&data["runs"]).take(PAGE) {
             pane = pane.child(self.link(
                 format!(
-                    "{} · {} · {} {} · {}",
-                    text(run, "created_at"),
+                    "{} · {} · {} · {}",
+                    if run["current"] == true {
+                        "현재"
+                    } else {
+                        "과거 명세"
+                    },
+                    local_time(text(run, "created_at")),
                     text(run, "check_id"),
-                    text(run, "state"),
-                    text(run, "verdict"),
-                    text(run, "error")
+                    detail::outcome(run)
                 ),
                 Page::Run {
                     task: id.into(),
@@ -529,6 +586,59 @@ impl Console {
                 },
                 cx,
             ));
+        }
+        pane = pane.child(self.toggle("검증기 · 증거 추가 · 작업 폴더 관리", false, cx));
+        if self.ui.more {
+            pane = pane
+                .child(self.edit(
+                    "증거 파일 경로 추가",
+                    "contract_add_evidence",
+                    json!({"task":id,"role":"deliverable"}),
+                    "path",
+                    &json!(""),
+                    cx,
+                ))
+                .child(self.edit(
+                    "검증기 폴더 등록",
+                    "contract_register_plugin",
+                    json!({}),
+                    "directory",
+                    &json!(""),
+                    cx,
+                ))
+                .child(text(&data["workspace"], "directory").to_owned());
+            pane = pane.child(self.button("검증기 예제 생성", cx, |s, w, c| {
+                s.form(
+                    "새 플러그인 폴더와 Python 실행 파일",
+                    "directory: ''\ninterpreter: ''\n".into(),
+                    |store, input| {
+                        let v: Value = serde_yaml_ng::from_str(input)?;
+                        command(
+                            store,
+                            "contract_init_plugin",
+                            json!({"directory":v["directory"],"interpreter":v["interpreter"]}),
+                        )
+                    },
+                    w,
+                    c,
+                );
+                Ok(())
+            }));
+            for plugin in rows(&self.data.resources) {
+                pane = pane.child(format!(
+                    "검증기: {} · {}",
+                    text(plugin, "id"),
+                    text(plugin, "version")
+                ));
+            }
+            for (label, op) in [
+                ("작업 폴더 준비", "contract_open_workspace"),
+                ("파일 수정안 가져오기", "contract_import_workspace"),
+                ("체크포인트 저장", "contract_checkpoint_workspace"),
+                ("완료 작업 폴더 보관", "contract_archive_workspace"),
+            ] {
+                pane = pane.child(self.operation(label, op, args.clone(), cx));
+            }
         }
         let count = ["runs", "evidence", "revisions"]
             .iter()
@@ -555,30 +665,44 @@ impl Console {
         };
         let args =
             json!({"id":id,"task":task,"revision":data["revision"],"version":data["version_id"]});
-        let mut pane = stack().child(format!("{} · v{}", text(data, "title"), data["number"]));
+        let mut actions = toolbar().child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(22.))
+                .font_weight(FontWeight::BOLD)
+                .child(text(data, "title").to_owned()),
+        );
+        let mut pane = stack().gap_3().flex_1().min_w_0();
+        let mut preview = div()
+            .id("excel-original")
+            .w_full()
+            .max_h(px(530.))
+            .overflow_scroll();
         if let Some(image) = &self.image {
-            pane = pane
-                .child(
-                    img(image.clone())
-                        .max_w_full()
-                        .max_h(px(if full { 1200. } else { 350. })),
-                )
-                .child(self.link(
-                    if full {
-                        "작게 보기"
-                    } else {
-                        "크게 보기"
-                    },
-                    page(version.clone(), !full),
-                    cx,
-                ));
+            preview = preview.child(if full {
+                img(image.clone()).flex_shrink_0()
+            } else {
+                img(image.clone()).max_w_full().max_h(px(380.))
+            });
+            pane = pane.child(self.link(
+                if full {
+                    "작게 보기"
+                } else {
+                    "크게 보기"
+                },
+                page(version.clone(), !full),
+                cx,
+            ));
         } else {
             for row in rows(&data["rows"]) {
-                pane = pane.child(
-                    rows(row)
-                        .map(|c| text(c, "text"))
-                        .collect::<Vec<_>>()
-                        .join("  │  "),
+                preview = preview.child(
+                    div().whitespace_nowrap().child(
+                        rows(row)
+                            .map(|c| text(c, "text"))
+                            .collect::<Vec<_>>()
+                            .join("  │  "),
+                    ),
                 );
             }
         }
@@ -586,60 +710,118 @@ impl Console {
         {
             let id = id.to_owned();
             let selected = text(data, "version_id").to_owned();
-            pane = pane.child(self.button("서식 있는 HTML 복사", cx, move |s, w, c| {
-                let (id, v) = (id.clone(), selected.clone());
-                s.submit(
-                    move |store| {
-                        let (html, text) = store.excel_clipboard(&id, Some(&v))?;
-                        smoke_todo_core::excel::clipboard::write(&html, &text)?;
-                        Ok(json!({"message":"Excel에 붙여넣을 수 있습니다."}))
-                    },
-                    w,
-                    c,
-                );
-                Ok(())
-            }));
+            actions = actions.child(
+                self.button("서식 복사", cx, move |s, w, c| {
+                    let (id, v) = (id.clone(), selected.clone());
+                    s.submit(
+                        move |store| {
+                            let (html, text) = store.excel_clipboard(&id, Some(&v))?;
+                            smoke_todo_core::excel::clipboard::write(&html, &text)?;
+                            Ok(json!({"message":"Excel에 붙여넣을 수 있습니다."}))
+                        },
+                        w,
+                        c,
+                    );
+                    Ok(())
+                })
+                .icon(IconName::Copy)
+                .primary(),
+            );
         }
-        for v in rows(&data["history"]) {
-            pane = pane.child(self.link(
-                format!("v{} · {}", v["number"], text(v, "created_at")),
-                page(Some(text(v, "id").into()), false),
-                cx,
-            ));
+        pane = pane.child(panel(cx).child(preview).child(muted(
+            format!("v{} 조회 중   ·   {}행", data["number"], data["total_rows"]),
+            cx,
+        )));
+        let mut side = stack()
+            .gap_3()
+            .bg(cx.theme().sidebar)
+            .p_4()
+            .rounded_md()
+            .child(section("버전 이력"));
+        for v in rows(&data["history"]).take(PAGE) {
+            let selected = v["id"] == data["version_id"];
+            let label = format!(
+                "v{}{}{}{}",
+                v["number"],
+                if v["latest"] == 1 { " · 최신" } else { "" },
+                if selected { " · 조회 중" } else { "" },
+                if v["pinned"] == 1 {
+                    " · 고정 증거"
+                } else {
+                    ""
+                }
+            );
+            let mut row = stack().gap_1().rounded_md().p_1();
+            if selected {
+                row = row
+                    .bg(cx.theme().accent)
+                    .border_1()
+                    .border_color(cx.theme().ring);
+            }
+            side = side.child(
+                row.child(
+                    self.link(label, page(Some(text(v, "id").into()), false), cx)
+                        .ghost(),
+                )
+                .child(muted(local_time(text(v, "created_at")), cx)),
+            );
         }
         if let Some(task) = task {
             #[cfg(windows)]
             {
-                pane = pane.child(self.paste_button(task, Some(data), cx));
+                side = side.child(self.paste_button(task, Some(data), cx));
             }
-            pane = pane
-                .child(self.operation("이 버전을 증거로 고정", "excel_pin", args.clone(), cx))
+            actions = actions
                 .child(self.edit(
-                    "파일 내보내기 · 대상 폴더",
+                    "내보내기",
                     "excel_export",
                     args.clone(),
                     "directory",
                     &json!(""),
                     cx,
                 ))
+                .child(self.toggle("더보기", false, cx));
+            pane = pane
+                .child(self.operation("이 버전을 증거로 고정", "excel_pin", args.clone(), cx))
                 .child(self.link("업무로 돌아가기", Page::Task(task.clone()), cx));
-            pane = pane.child(self.button("표와 교체 이력 삭제", cx, move |s, w, c| {
-                let args = args.clone();
-                s.form(
-                    "고정 증거는 보존합니다. 확인하려면 ‘삭제’를 입력하세요.",
-                    String::new(),
-                    move |store, input| {
-                        ensure!(input.trim() == "삭제", "확인 문구가 다릅니다");
-                        command(store, "excel_delete", args.clone())?;
-                        Ok(json!({"return_to_task":args["task"]}))
-                    },
-                    w,
-                    c,
+            if self.ui.more {
+                side = side.child(
+                    self.button("표와 교체 이력 삭제", cx, move |s, w, c| {
+                        let args = args.clone();
+                        s.form(
+                            "고정 증거는 보존합니다. 확인하려면 ‘삭제’를 입력하세요.",
+                            String::new(),
+                            move |store, input| {
+                                ensure!(input.trim() == "삭제", "확인 문구가 다릅니다");
+                                command(store, "excel_delete", args.clone())?;
+                                Ok(json!({"return_to_task":args["task"]}))
+                            },
+                            w,
+                            c,
+                        );
+                        Ok(())
+                    })
+                    .danger(),
                 );
-                Ok(())
-            }));
+            }
         }
-        pane.child(self.pager(rows(&data["history"]).count(), cx))
+        side = side
+            .child(muted(
+                "고정한 증거는 표를 교체하거나 삭제해도 유지됩니다.",
+                cx,
+            ))
+            .child(self.pager(rows(&data["history"]).count(), cx));
+        let body = if self.ui.compact {
+            stack().child(pane.flex_none()).child(side)
+        } else {
+            div()
+                .flex()
+                .items_start()
+                .gap_4()
+                .child(pane)
+                .child(side.w(px(300.)).flex_shrink_0())
+        };
+        stack().gap_4().child(actions).child(body)
     }
 
     fn settings_view(&self, cx: &Cx) -> Div {

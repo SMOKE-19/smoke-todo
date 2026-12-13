@@ -95,6 +95,32 @@ fn insert_spec(db: &Connection, task_id: &str, body: &Value) -> Result<String> {
     Ok(spec_id)
 }
 
+// The last attempt (including cancellation/errors) is distinct from the last
+// valid verdict. Neither can cross the task's adopted specification boundary.
+pub(crate) fn check_summary(db: &Connection, task_id: &str) -> Result<Value> {
+    let spec_id = bound_spec(db, task_id)?;
+    let number: i64 = db.query_row(
+        "SELECT number FROM spec_revisions WHERE id=?1",
+        [&spec_id],
+        |r| r.get(0),
+    )?;
+    let checks = queries::collect(db, "SELECT json_object(
+        'check_id',c.value->>'id','description',c.value->>'description',
+        'configured',json(CASE WHEN json_type(c.value,'$.verifier')='object' THEN 'true' ELSE 'false' END),
+        'inputs',(SELECT json_group_array(coalesce(e.name,'연결 끊김'))
+            FROM json_each(c.value,'$.inputs') i LEFT JOIN evidence e ON e.id=i.value AND e.task_id=?1),
+        'verdict',(SELECT r.result->>'$.report.verdict' FROM verification_runs r
+            WHERE r.task_id=?1 AND r.spec_id=?2 AND r.check_id=c.value->>'id' AND r.state='finished'
+            ORDER BY r.rowid DESC LIMIT 1),
+        'run',json((SELECT json_object('id',r.id,'state',r.state,'verdict',r.result->>'$.report.verdict',
+            'error',r.result->>'error','time',coalesce(r.finished_at,r.started_at,r.created_at))
+            FROM verification_runs r WHERE r.task_id=?1 AND r.spec_id=?2 AND r.check_id=c.value->>'id'
+            ORDER BY r.rowid DESC LIMIT 1)))
+        FROM spec_revisions s,json_each(s.body,'$.acceptance') c WHERE s.id=?2",
+        &[&task_id,&spec_id],|r|queries::parse(r,0))?;
+    Ok(json!({"number":number,"checks":checks}))
+}
+
 fn bound_spec(db: &Connection, task_id: &str) -> Result<String> {
     Ok(db.query_row(
         "SELECT spec_id FROM task_contracts WHERE task_id=?1",
@@ -640,12 +666,7 @@ impl Store {
                     'verdict',json_extract(result,'$.report.verdict'),'error',json_extract(result,'$.error'),
                     'current',json(CASE WHEN spec_id=?2 THEN 'true' ELSE 'false' END)) FROM verification_runs WHERE task_id=?1 ORDER BY rowid DESC LIMIT ?3 OFFSET ?4",
                     &[&task_id,&spec_id,&limit,&offset],|r|queries::parse(r,0))?;
-                let checks = queries::collect(&db,"SELECT json_object('check_id',json_extract(c.value,'$.id'),
-                    'configured',json(CASE WHEN json_type(c.value,'$.verifier')='object' THEN 'true' ELSE 'false' END),
-                    'run',json((SELECT json_object('id',r.id,'state',r.state,'verdict',json_extract(r.result,'$.report.verdict'),'error',json_extract(r.result,'$.error'))
-                        FROM verification_runs r WHERE r.task_id=?1 AND r.spec_id=?2 AND r.check_id=json_extract(c.value,'$.id') ORDER BY r.rowid DESC LIMIT 1)))
-                    FROM spec_revisions s,json_each(s.body,'$.acceptance') c WHERE s.id=?2",
-                    &[&task_id,&spec_id],|r|queries::parse(r,0))?;
+                let summary = check_summary(&db, task_id)?;
                 let pending_children: i64 = db.query_row("SELECT count(*) FROM tasks WHERE parent_id=?1
                     AND coalesce(json_extract(body,'$.required_child'),1)=1
                     AND status<>'DONE' AND NOT (status='ARCHIVED' AND json_extract(body,'$.archived_from')='DONE')",
@@ -669,7 +690,7 @@ impl Store {
                 };
                 Ok(
                     json!({"spec_id":spec_id,"specification":current,"revisions":revisions,"evidence":evidence,
-                    "runs":runs,"checks":checks,"pending_children":pending_children,"workspace":workspace,"checkpoints":checkpoints}),
+                    "runs":runs,"checks":summary["checks"],"number":summary["number"],"pending_children":pending_children,"workspace":workspace,"checkpoints":checkpoints}),
                 )
             }
             "contract_spec" => spec_body(&db, text(&args, "task")?, text(&args, "id")?),

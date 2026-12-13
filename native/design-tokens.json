@@ -1,0 +1,49 @@
+{
+  "revision": "R02",
+  "theme_default": "dark",
+  "dark": {
+    "bg": "#101713",
+    "side": "#151F19",
+    "surface": "#1A2720",
+    "hover": "#22342A",
+    "line": "#2B3B32",
+    "strong": "#405649",
+    "text": "#E4EBE6",
+    "muted": "#A6B6AB",
+    "dim": "#8E9F94",
+    "accent": "#82C8A2",
+    "accent-bg": "#203C2D",
+    "primary": "#83C5A0",
+    "onprimary": "#11281B",
+    "green": "#9BDBA4",
+    "red": "#F39897",
+    "yellow": "#E0BD78",
+    "blue": "#8FAECA"
+  },
+  "light": {
+    "bg": "#FFFFFF",
+    "side": "#F3F7F4",
+    "surface": "#F7FAF8",
+    "hover": "#E7F0EA",
+    "line": "#D9E3DC",
+    "strong": "#BFCEC3",
+    "text": "#233128",
+    "muted": "#506358",
+    "dim": "#62756A",
+    "accent": "#256B46",
+    "accent-bg": "#DCEEE2",
+    "primary": "#286A47",
+    "onprimary": "#FFFFFF",
+    "green": "#1D713B",
+    "red": "#BD4148",
+    "yellow": "#926511",
+    "blue": "#365DB0"
+  },
+  "layout": {
+    "sidebar_px": 210,
+    "inspector_px": 300,
+    "row_px": 34,
+    "radius_px": 7
+  },
+  "note": "Accent is interaction; green is PASS semantics. Keep source Excel and captured image colors unchanged."
+}

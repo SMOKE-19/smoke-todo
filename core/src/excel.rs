@@ -386,7 +386,10 @@ impl Store {
                     "SELECT a.revision,json_extract(r.body,'$.title') FROM excel_assets a JOIN resources r ON r.id=a.resource_id WHERE a.resource_id=?1",
                     [asset],|r|Ok((r.get(0)?,r.get(1)?)))?;
                 let history=queries::collect(&db,
-                    "SELECT json_object('id',id,'number',number,'created_at',created_at) FROM excel_versions WHERE resource_id=?1 ORDER BY number DESC LIMIT ?2 OFFSET ?3",
+                    "SELECT json_object('id',id,'number',number,'created_at',created_at,
+                     'latest',id=(SELECT current_version FROM excel_assets WHERE resource_id=?1),
+                     'pinned',EXISTS(SELECT 1 FROM excel_evidence WHERE version_id=excel_versions.id))
+                     FROM excel_versions WHERE resource_id=?1 ORDER BY number DESC LIMIT ?2 OFFSET ?3",
                     &[&asset,&limit,&offset],|r|queries::parse(r,0))?;
                 drop(db);
                 let source=String::from_utf8(bytes(&self.root,files.iter().find(|f|f.name=="table.html").context("Missing HTML")?)?)?;

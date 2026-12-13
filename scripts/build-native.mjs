@@ -1,8 +1,9 @@
 import path from 'node:path';
+import { homedir } from 'node:os';
 import { existsSync } from 'node:fs';
 import { mkdir, readFile, writeFile, rename, mkdtemp, readdir, rm } from 'node:fs/promises';
 import { root, manifestPath, installerName, sha256, run, deliver, loadConfig } from './delivery.mjs';
-import { renderUpdater, stageUpdate } from './update-feed.mjs';
+import { publicManifest, renderUpdater, stageUpdate } from './update-feed.mjs';
 
 const args = new Set(process.argv.slice(2));
 const cross = args.has('--windows') && process.platform === 'linux';
@@ -53,7 +54,15 @@ async function main() {
     }
   }
   const cargoArgs = ['build','--locked','--release','-p','smoke-todo-gpui','-p','smoke-todo-core','--bins'];
-  if (windows) cargoArgs.push('--target',target);
+  if (windows) {
+    cargoArgs.push('--target',target);
+    // Rust embeds source paths in panic locations even after stripping symbols.
+    const flags = env.CARGO_ENCODED_RUSTFLAGS?.split('\x1f') ?? (env.RUSTFLAGS ?? '').split(' ').filter(Boolean);
+    for (const [dir,alias] of [[homedir(),'/user'],[env.CARGO_HOME || path.join(homedir(),'.cargo'),'/cargo'],[root,'/src']]) {
+      flags.push(`--remap-path-prefix=${dir}=${alias}`);
+    }
+    env.CARGO_ENCODED_RUSTFLAGS = flags.join('\x1f');
+  }
   await run('cargo',cargoArgs,{env,stdio:'inherit'});
   if (!windows) return;
   const version = JSON.parse(await readFile(path.join(root,'package.json'),'utf8')).version;
@@ -90,10 +99,14 @@ async function main() {
     await rename(setup,output);
     const digest = await sha256(output);
     console.log(`${file}\nSHA-256: ${digest}`);
-    if (args.has('--candidate')) return;
+    const exeSha256=await sha256(path.join(portable,target,'release','smoke-todo-gpui.exe'));
+    if (args.has('--candidate')) {
+      await rename(updaterFile,path.join(path.dirname(output),'Update-SmokeTodo.cmd'));
+      await writeFile(path.join(path.dirname(output),'latest.json'),publicManifest({version,ui:'gpui',sha256:digest,exeSha256}));
+      return;
+    }
     let revision='uncommitted';
     try { revision=await run('git',['rev-parse','--short=12','HEAD']); } catch { /* First local build. */ }
-    const exeSha256=await sha256(path.join(portable,target,'release','smoke-todo-gpui.exe'));
     const manifest = {file,version,ui:'gpui',sha256:digest,exeSha256,revision,dirty:Boolean(await run('git',['status','--porcelain'])),builtAt:new Date().toISOString(),remoteName:installerName};
     await stageUpdate(manifest,updater);
     const tmp = path.join(staging,'manifest.json');

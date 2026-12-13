@@ -67,6 +67,11 @@ pub fn text<'a>(value: &'a Value, key: &str) -> &'a str {
 
 #[derive(Default)]
 pub struct Snapshot {
+    pub projects: Value,
+    pub task: Value,
+    pub summary: Value,
+    pub children: Value,
+    pub queued: u64,
     pub data: Value,
     pub resources: Value,
     pub tables: Value,
@@ -76,6 +81,17 @@ pub struct Snapshot {
 type ArcImage = std::sync::Arc<gpui_kit::Image>;
 
 impl Page {
+    pub fn task_id(&self) -> Option<&str> {
+        match self {
+            Self::Task(id)
+            | Self::TaskTab { id, .. }
+            | Self::Contract(id)
+            | Self::History(id)
+            | Self::Spec { task: id, .. }
+            | Self::Run { task: id, .. } => Some(id),
+            _ => None,
+        }
+    }
     pub fn title(&self) -> &'static str {
         match self {
             Self::Today => "오늘의 업무",
@@ -108,7 +124,19 @@ impl Page {
             args["offset"] = json!(offset);
             store.query(name, args)
         };
-        let mut result = Snapshot::default();
+        let mut result = Snapshot {
+            projects: store.query("projects", json!({"limit":200}))?,
+            queued: store.query("status", json!({}))?["queued"]
+                .as_u64()
+                .unwrap_or_default(),
+            ..Default::default()
+        };
+        if let Some(id) = self.task_id() {
+            result.task = store.query("task", json!({"id":id}))?;
+            if !matches!(self, Self::Contract(_)) {
+                result.summary = store.query("check_summary", json!({"id":id}))?;
+            }
+        }
         result.data = match self {
             Self::Today | Self::Calendar(_) => {
                 let weeks = if let Self::Calendar(weeks) = self {
@@ -145,7 +173,7 @@ impl Page {
                 for status in STATUSES {
                     columns[*status] = query(
                         "board",
-                        json!({"status":status,"project":if project=="INBOX"{None}else{Some(project)}}),
+                        json!({"status":status,"checks":true,"project":if project=="INBOX"{None}else{Some(project)}}),
                     )?;
                 }
                 columns
@@ -156,6 +184,7 @@ impl Page {
             Self::Captures => query("captures", json!({}))?,
             Self::Queue => query("status", json!({}))?,
             Self::Task(id) => {
+                result.children = query("task_children", json!({"parent":id}))?;
                 result.resources = query("resources", json!({"id":id}))?;
                 result.tables = query("excel_list", json!({"task":id}))?;
                 for table in rows(&result.tables).take(4) {
@@ -184,7 +213,7 @@ impl Page {
                         .inline_tables
                         .push((asset.into(), thumbnail, preview));
                 }
-                query("task", json!({"id":id}))?
+                result.task.clone()
             }
             Self::Resource(id) => {
                 let resource = query("resource", json!({"id":id}))?;
@@ -223,6 +252,10 @@ impl Page {
             }
             Self::Spec { task, id } => query("contract_spec", json!({"task":task,"id":id}))?,
             Self::History(id) => query("timeline", json!({"id":id}))?,
+            Self::TaskTab {
+                id,
+                tab: "하위 업무",
+            } => query("task_children", json!({"parent":id}))?,
             Self::TaskTab { id, tab } => query(
                 match *tab {
                     "관계" => "relations",

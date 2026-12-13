@@ -1,5 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod detail;
+mod forest;
 #[cfg(windows)]
 mod native;
 mod planning;
@@ -9,9 +11,10 @@ mod views;
 mod workspace;
 
 use anyhow::{Result, ensure};
+use forest::{display, local_time, muted, panel, section};
 use gpui_kit::{
     component::{
-        ActiveTheme, Theme, ThemeMode,
+        ActiveTheme, IconName, Sizable, Theme, ThemeMode,
         button::{Button, ButtonVariants},
         input::{Editor, EditorState, Input, InputState, Textarea, TextareaState},
     },
@@ -38,6 +41,8 @@ struct Form {
 }
 
 struct Console {
+    focus: FocusHandle,
+    ui: forest::Workbench,
     button_index: std::cell::Cell<usize>,
     store: Store,
     page: Page,
@@ -92,9 +97,11 @@ impl Console {
             .map(|s| s.opencode.provider)
             .unwrap_or_else(|_| "opencode".into());
         let mut view = Self {
+            focus: cx.focus_handle(),
+            ui: Default::default(),
             button_index: Default::default(),
             store,
-            page: Page::Today,
+            page: Page::Board("INBOX".into()),
             offset: 0,
             generation: 0,
             data: Snapshot::default(),
@@ -135,6 +142,7 @@ impl Console {
             .detach();
         cx.observe(&view.yaml, |s, _, c| s.invalidate_search(c))
             .detach();
+        view.focus.focus(window, cx);
         view.reload(cx);
         view
     }
@@ -149,6 +157,8 @@ impl Console {
         let index = self.button_index.get();
         self.button_index.set(index + 1);
         Button::new((SharedString::from(label.clone()), index))
+            .tab_stop(true)
+            .small()
             .label(label)
             .on_click(cx.listener(move |this, _, w, cx| {
                 if this.saving {
@@ -220,6 +230,12 @@ impl Console {
     }
 
     fn go(&mut self, page: Page, w: &mut Window, cx: &mut Cx) -> Result<()> {
+        if let Page::Board(project) = &self.page {
+            self.ui.board = Some((project.clone(), self.offset));
+        }
+        if matches!(page, Page::Compose(_)) && !matches!(self.page, Page::Compose(_)) {
+            self.ui.return_page = Some(self.page.clone());
+        }
         if let Page::Compose(parent) = &self.page {
             self.drafts.insert(parent.clone(), self.source(cx)?);
         }
@@ -230,21 +246,49 @@ impl Console {
         self.form = self.pending_forms.remove(&page);
         self.path.clear();
         self.notice.clear();
+        self.ui.more = false;
+        self.ui.properties_open = false;
+        self.ui.notice_open = false;
+        self.focus.focus(w, cx);
+        self.ui.advanced = false;
+        self.ui.picks = Value::Null;
         self.offset = 0;
+        if let Page::Board(project) = &page {
+            if let Some((last, offset)) = &self.ui.board
+                && last == project
+            {
+                self.offset = *offset;
+            } else {
+                self.ui.selected = None;
+                self.ui.board_scroll = ScrollHandle::new();
+                self.ui.column_scroll = ScrollHandle::new();
+            }
+        }
         if let Page::Compose(parent) = &page {
-            let source = self
-                .drafts
-                .get(parent)
-                .cloned()
-                .unwrap_or_else(|| EMPTY_JOB.into());
+            let source = self.drafts.get(parent).cloned().unwrap_or_else(|| {
+                if parent.is_none()
+                    && let Some((project, _)) = &self.ui.board
+                    && project != "INBOX"
+                {
+                    return format!("{EMPTY_JOB}project_id: {}\n", json!(project));
+                }
+                EMPTY_JOB.into()
+            });
             self.yaml_mode = false;
             if self.set_source(source.clone(), w, cx).is_err() {
                 self.yaml_mode = true;
                 self.yaml.update(cx, |s, c| s.set_value(source, w, c));
             }
-            self.title.read(cx).focus_handle(cx).focus(w, cx);
+            if self.yaml_mode {
+                self.yaml.read(cx).focus_handle(cx).focus(w, cx);
+            } else {
+                self.title.read(cx).focus_handle(cx).focus(w, cx);
+            }
         }
         self.page = page;
+        if matches!(self.page, Page::Palette) {
+            self.search.read(cx).focus_handle(cx).focus(w, cx);
+        }
         self.reload(cx);
         Ok(())
     }
@@ -254,6 +298,7 @@ impl Console {
         let ticket = self.generation;
         let (page, store, offset) = (self.page.clone(), self.store.clone(), self.offset);
         self.loading = true;
+        self.ui.failed = false;
         self.data = Snapshot::default();
         self.image = None;
         let job = cx
@@ -274,7 +319,10 @@ impl Console {
                             .map(|bytes| Arc::new(Image::from_bytes(ImageFormat::Png, bytes)));
                         s.data = data;
                     }
-                    Err(e) => s.notice = e.to_string(),
+                    Err(e) => {
+                        s.ui.failed = true;
+                        s.notice = e.to_string()
+                    }
                 }
                 c.notify();
             });
@@ -303,6 +351,7 @@ impl Console {
                 match result {
                     Ok(result) => {
                         s.form = None;
+                        s.ui.more = false;
                         if let Some(id) = result["return_to_task"].as_str() {
                             s.page = Page::Task(id.into());
                             s.offset = 0;
@@ -336,7 +385,12 @@ impl Console {
                         let _ = w;
                         s.reload(c);
                     }
-                    Err(e) => s.notice = e.to_string(),
+                    Err(e) => {
+                        s.notice = e.to_string();
+                        if matches!(s.page, Page::Board(_)) {
+                            s.reload(c);
+                        }
+                    }
                 }
                 c.notify();
             });
@@ -433,7 +487,7 @@ impl Console {
     }
 
     fn composer(&self, cx: &Cx) -> Div {
-        let mut pane = stack().child(
+        let mut pane = stack().w_full().max_w(px(760.)).mx_auto().gap_3().child(
             toolbar()
                 .child(self.button(
                     if self.yaml_mode {
@@ -443,24 +497,42 @@ impl Console {
                     },
                     cx,
                     |s, w, c| {
+                        if s.yaml_mode {
+                            s.path.clear();
+                        }
                         s.set_source(s.source(c)?, w, c)?;
                         s.yaml_mode = !s.yaml_mode;
                         s.cancel_search();
                         Ok(())
                     },
                 ))
-                .child(self.button("저장", cx, |s, w, c| {
-                    let Page::Compose(parent) = &s.page else {
-                        return Ok(());
-                    };
-                    let mut args = json!({"job":parse_job(&s.source(c)?)?,"parent_id":parent});
-                    if s.retry.as_ref().is_none_or(|(last, _)| last != &args) {
-                        s.retry = Some((args.clone(), key()));
-                    }
-                    args["key"] = json!(s.retry.as_ref().unwrap().1);
-                    s.submit(move |store| command(store, "create_job_tree", args), w, c);
-                    Ok(())
-                })),
+                .child(div().flex_1())
+                .child(
+                    self.button("취소 · 초안 유지", cx, |s, w, c| {
+                        s.go(
+                            s.ui.return_page.clone().unwrap_or_else(|| s.board_page()),
+                            w,
+                            c,
+                        )
+                    })
+                    .ghost(),
+                )
+                .child(
+                    self.button("업무 저장", cx, |s, w, c| {
+                        let Page::Compose(parent) = &s.page else {
+                            return Ok(());
+                        };
+                        let mut args = json!({"job":parse_job(&s.source(c)?)?,"parent_id":parent});
+                        if s.retry.as_ref().is_none_or(|(last, _)| last != &args) {
+                            s.retry = Some((args.clone(), key()));
+                        }
+                        args["key"] = json!(s.retry.as_ref().unwrap().1);
+                        s.submit(move |store| command(store, "create_job_tree", args), w, c);
+                        Ok(())
+                    })
+                    .primary()
+                    .icon(IconName::Check),
+                ),
         );
         if self.yaml_mode {
             pane = pane.child(Editor::new(&self.yaml).h(px(320.)));
@@ -484,6 +556,45 @@ impl Console {
             if let Ok(mut root) = self.source(cx).and_then(|v| parse_job(&v))
                 && let Ok(node) = workspace::job_node(&mut root, &self.path)
             {
+                let project = self.project(text(node, "project_id"));
+                let mut project_bar = toolbar()
+                    .child(muted("초기 상태   ·   미분류", cx))
+                    .child(self.toggle("프로젝트", false, cx))
+                    .child(if project.is_empty() {
+                        "기본값".into()
+                    } else {
+                        project
+                    });
+                if self.ui.more {
+                    for option in
+                        std::iter::once(&Value::Null).chain(workspace::rows(&self.data.projects))
+                    {
+                        let id = option["id"].clone();
+                        project_bar = project_bar.child(self.button(
+                            if id.is_null() {
+                                "기본값"
+                            } else {
+                                text(option, "title")
+                            },
+                            cx,
+                            move |s, w, c| {
+                                let mut job = parse_job(&s.source(c)?)?;
+                                workspace::job_node(&mut job, &s.path)?["project_id"] = id.clone();
+                                s.set_source(serde_yaml_ng::to_string(&job)?, w, c)?;
+                                s.ui.more = false;
+                                s.cancel_search();
+                                Ok(())
+                            },
+                        ));
+                    }
+                }
+                pane = pane.child(project_bar);
+                for related in workspace::rows(&node["related_subjects"]) {
+                    pane = pane.child(muted(
+                        format!("연결 자료  ·  {}", text(related, "title")),
+                        cx,
+                    ));
+                }
                 for (i, child) in workspace::rows(&node["sub_jobs"]).enumerate() {
                     branch = branch.child(self.button(
                         format!("{} · {}", i + 1, text(child, "job_title")),
@@ -516,27 +627,41 @@ impl Console {
                 Ok(())
             })));
         }
+        pane = pane.child(self.toggle("고급 · 모델 설정", true, cx));
+        if self.ui.advanced {
+            pane = pane.child(toolbar().child(self.button(
+                if self.mode == "opencode" {
+                    "OC 기본모델"
+                } else {
+                    "OC + 로컬 서빙 Qwen3.5 4B"
+                },
+                cx,
+                |s, _, _| {
+                    s.mode = if s.mode == "opencode" {
+                        "opencode_local"
+                    } else {
+                        "opencode"
+                    }
+                    .into();
+                    s.cancel_search();
+                    Ok(())
+                },
+            )));
+        }
         pane = pane.child(
             toolbar()
-                .child(self.button(
-                    if self.mode == "opencode" {
-                        "OC 기본모델"
+                .child(
+                    self.button("관련 자료 검색 · Ctrl+1", cx, |s, _, c| s.suggest(c))
+                        .icon(IconName::Search),
+                )
+                .child(muted(
+                    if self.search_id.is_some() {
+                        "검색 중…"
                     } else {
-                        "OC + 로컬 서빙 Qwen3.5 4B"
+                        "선택한 자료만 초안에 연결됩니다."
                     },
                     cx,
-                    |s, _, _| {
-                        s.mode = if s.mode == "opencode" {
-                            "opencode_local"
-                        } else {
-                            "opencode"
-                        }
-                        .into();
-                        s.cancel_search();
-                        Ok(())
-                    },
-                ))
-                .child(self.button("관련 자료 검색 · Ctrl+1", cx, |s, _, c| s.suggest(c))),
+                )),
         );
         for candidate in workspace::rows(&self.duplicates) {
             pane = pane.child(self.link(
@@ -583,107 +708,73 @@ impl Console {
     }
 }
 
-impl Render for Console {
-    fn render(&mut self, _: &mut Window, cx: &mut Cx) -> impl IntoElement {
-        self.button_index.set(0);
-        let mut nav = stack()
-            .w(px(178.))
-            .flex_shrink_0()
-            .p_3()
-            .child("SMOKE / TODO");
-        for page in [
-            Page::Today,
-            Page::Tree(None),
-            Page::Board("INBOX".into()),
-            Page::Calendar(0),
-            Page::Projects,
-            Page::Search {
-                scope: "search",
-                text: String::new(),
-            },
-            Page::Search {
-                scope: "vault",
-                text: String::new(),
-            },
-            Page::Graph,
-            Page::Captures,
-            Page::Queue,
-            Page::Settings,
-            Page::Compose(None),
-        ] {
-            let active = self.page.title() == page.title();
-            let link = self.link(page.title(), page, cx);
-            nav = nav.child(if active { link.primary() } else { link });
+impl Console {
+    fn form_view(&self, form: &Form, cx: &Cx) -> Div {
+        #[cfg(windows)]
+        if let Some(preview) = &form.preview {
+            return self.capture_view(form, preview, cx);
         }
-        nav = nav.child(self.button("밝게 / 어둡게", cx, |s, w, c| {
-            let mode = if c.theme().is_dark() {
-                ThemeMode::Light
-            } else {
-                ThemeMode::Dark
-            };
-            std::fs::write(
-                s.store.root().join("theme"),
-                if mode == ThemeMode::Dark {
-                    "dark"
-                } else {
-                    "light"
-                },
-            )?;
-            Theme::change(mode, Some(w), c);
-            Ok(())
-        }));
-        let palette = self.link("빠른 실행 · Ctrl+K", Page::Palette, cx);
-        nav = nav.child(if matches!(self.page, Page::Palette) {
-            palette.primary()
-        } else {
-            palette
-        });
-        let mut heading = toolbar().child(div().text_xl().child(self.page.title()));
-        if !self.notice.is_empty() {
-            heading = heading.child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(self.notice.clone()),
-            );
-        }
-        let mut pane = stack().flex_1().min_w_0().p_4().child(heading);
-        if let Some(form) = &self.form {
-            #[cfg(windows)]
-            if let Some(preview) = &form.preview {
-                pane = pane.child(preview.clone());
-            }
-            pane = pane
-                .child(form.label.clone())
-                .child(Textarea::new(&form.editor))
-                .child(
-                    toolbar()
-                        .child(self.button("적용", cx, |s, w, c| {
+        panel(cx)
+            .child(form.label.clone())
+            .child(Textarea::new(&form.editor))
+            .child(
+                toolbar()
+                    .child(
+                        self.button("적용", cx, |s, w, c| {
                             let form = s.form.as_ref().unwrap();
                             let value = form.editor.read(c).value().to_string();
                             let apply = form.apply.clone();
                             s.submit(move |store| apply(store, &value), w, c);
                             Ok(())
-                        }))
-                        .child(self.button("취소", cx, |s, _, _| {
-                            s.form = None;
-                            Ok(())
-                        })),
-                );
-        } else if matches!(self.page, Page::Compose(_)) {
-            pane = pane.child(self.composer(cx));
-        } else if self.loading {
-            pane = pane.child("읽는 중…");
-        } else {
-            pane = pane.child(self.page_view(cx));
-        }
-        div()
-            .size_full()
-            .flex()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
+                        })
+                        .primary(),
+                    )
+                    .child(self.button("취소", cx, |s, _, _| {
+                        s.form = None;
+                        Ok(())
+                    })),
+            )
+    }
+}
+impl Render for Console {
+    fn render(&mut self, w: &mut Window, cx: &mut Cx) -> impl IntoElement {
+        self.button_index.set(0);
+        self.ui.compact = w.viewport_size().width < px(1100.);
+        self.ui.narrow_board = w.viewport_size().width < px(1260.);
+        let label = div()
+            .text_size(px(23.))
+            .font_weight(FontWeight::BOLD)
+            .child(self.page.title());
+        self.layout(label, cx)
+            .id("workbench")
+            .track_focus(&self.focus)
             .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, c| {
                 if s.saving {
+                    return;
+                }
+                if matches!(s.page, Page::Palette | Page::Search { .. })
+                    && e.keystroke.key == "enter"
+                    && s.search.read(c).focus_handle(c).is_focused(w)
+                    && !s.search.read(c).is_composing()
+                {
+                    let scope = if let Page::Search { scope, .. } = s.page {
+                        scope
+                    } else {
+                        "search"
+                    };
+                    let text = s.search.read(c).value().to_string();
+                    if let Err(e) = s.go(Page::Search { scope, text }, w, c) {
+                        s.notice = e.to_string();
+                    }
+                    c.stop_propagation();
+                    return;
+                }
+                if s.form.is_none()
+                    && matches!(s.page, Page::Board(_))
+                    && e.keystroke.key == "escape"
+                {
+                    s.ui.selected = None;
+                    c.notify();
                     return;
                 }
                 if e.keystroke.modifiers.control && e.keystroke.key == "k" {
@@ -713,15 +804,6 @@ impl Render for Console {
                     c.stop_propagation();
                 }
             }))
-            .child(div().id("nav").h_full().overflow_y_scroll().child(nav))
-            .child(
-                div()
-                    .id("content")
-                    .size_full()
-                    .min_w_0()
-                    .overflow_y_scroll()
-                    .child(pane),
-            )
     }
 }
 
@@ -762,7 +844,7 @@ fn main() -> Result<()> {
             gpui_kit::init(cx);
             let light =
                 std::fs::read_to_string(store.root().join("theme")).is_ok_and(|s| s == "light");
-            Theme::change(
+            forest::theme(
                 if light {
                     ThemeMode::Light
                 } else {
@@ -784,14 +866,34 @@ fn main() -> Result<()> {
                         while events.recv().await.is_ok() {
                             if weak
                                 .update(c, |s, c| {
-                                    if s.form.is_none()
-                                        && !s.saving
-                                        && matches!(
-                                            s.page,
-                                            Page::Contract(_) | Page::Run { .. } | Page::Queue
-                                        )
-                                    {
-                                        s.reload(c);
+                                    if !s.saving {
+                                        if s.form.is_none()
+                                            && matches!(
+                                                s.page,
+                                                Page::Contract(_) | Page::Run { .. } | Page::Queue
+                                            )
+                                        {
+                                            s.reload(c);
+                                        } else {
+                                            let store = s.store.clone();
+                                            let ticket = s.generation;
+                                            let count = c.background_executor().spawn(async move {
+                                                store.query("status", json!({}))
+                                            });
+                                            c.spawn(async move |weak, c| {
+                                                if let Ok(status) = count.await {
+                                                    let _ = weak.update(c, |s, c| {
+                                                        if s.generation == ticket {
+                                                            s.data.queued = status["queued"]
+                                                                .as_u64()
+                                                                .unwrap_or_default();
+                                                            c.notify();
+                                                        }
+                                                    });
+                                                }
+                                            })
+                                            .detach();
+                                        }
                                     }
                                 })
                                 .is_err()

@@ -34,9 +34,8 @@ Section "Smoke Todo"
   SetOutPath "$INSTDIR"
   ClearErrors
   File /oname=smoke-todo.new.exe "${BIN}\smoke-todo-gpui.exe"
-  SetOverwrite off
+  ; Upgrade the Start Menu updater together with the application.
   File "/oname=Update-SmokeTodo.cmd" "${UPDATER}"
-  SetOverwrite on
   File "..\THIRD_PARTY_NOTICES.txt"
   SetOutPath "$INSTDIR\tools"
   File "${BIN}\smoke-todo-verifier.exe"

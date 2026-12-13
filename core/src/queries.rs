@@ -92,6 +92,10 @@ impl Store {
                 let body: String = db.query_row("SELECT body FROM resources WHERE id=?1", [text(&args,"id")?], |r| r.get(0))?;
                 Ok(serde_json::from_str(&body)?)
             }
+            "check_summary" => contracts::check_summary(db,text(&args,"id")?),
+            "task_picker" => collect(db, "SELECT json_object('id',id,'title',body->>'title') FROM tasks
+                WHERE instr(lower(body->>'title'),lower(?1)) OR id=?1 ORDER BY rowid DESC LIMIT ?2 OFFSET ?3",
+                &[&text(&args,"q")?,&limit,&offset], |r|parse(r,0)),
             "board" => {
                 let status: Status = serde_json::from_value(args["status"].clone())?;
                 let status = status_name(status);
@@ -103,12 +107,22 @@ impl Store {
                 collect(db, "SELECT json_object('id',id,'title',json_extract(body,'$.title'),'project_id',project_id,
                     'status',status,'priority',priority,'revision',json_extract(body,'$.revision'),
                     'scheduled_at',scheduled_at,'due_at',due_at,'board_order',board_order,
+                    'archived_from',body->>'archived_from','lifecycle',body->>'lifecycle','objective',body->>'objective',
+                    'children',(SELECT count(*) FROM tasks c WHERE c.parent_id=tasks.id),
+                    'completed',(SELECT count(*) FROM tasks c WHERE c.parent_id=tasks.id AND
+                        (c.status='DONE' OR (c.status='ARCHIVED' AND c.body->>'archived_from'='DONE'))),
                     'resources',(SELECT count(*) FROM context_links WHERE task_id=tasks.id),
                     'new_context',EXISTS(SELECT 1 FROM context_links WHERE task_id=tasks.id AND linked_at>strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 day')))
                     FROM tasks WHERE status=?1 AND (?2 IS NULL OR project_id=?2) AND (?3 IS NULL OR priority=?3)
                     AND (?4 IS NULL OR scheduled_at=?4 OR due_at=?4 OR (scheduled_at>=?5 AND scheduled_at<?6 AND length(scheduled_at)>10)
                         OR (due_at>=?5 AND due_at<?6 AND length(due_at)>10))
-                    ORDER BY board_order,id LIMIT ?7 OFFSET ?8", &[&status,&project,&priority,&day,&start,&end,&limit,&offset], |r| parse(r,0))
+                    ORDER BY board_order,id LIMIT ?7 OFFSET ?8", &[&status,&project,&priority,&day,&start,&end,&limit,&offset], |r| {
+                        let mut row = parse(r,0)?;
+                        if args["checks"] == true {
+                            row["summary"] = contracts::check_summary(db,text(&row,"id")?)?;
+                        }
+                        Ok(row)
+                    })
             }
             "projects" => collect(db, "SELECT json_object('id',id,'title',title,'color',color) FROM projects ORDER BY title,id LIMIT ?1 OFFSET ?2",
                 &[&limit,&offset], |r| parse(r,0)),

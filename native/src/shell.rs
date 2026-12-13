@@ -288,7 +288,7 @@ impl Console {
     pub fn paste_button(&self, task: &str, previous: Option<&Value>, cx: &Cx) -> Div {
         let mut buttons = toolbar();
         for archive in [true, false] {
-            if !archive && previous.is_none() {
+            if !archive && (previous.is_none() || !self.ui.more) {
                 continue;
             }
             let request = json!({"task":task,"replace":previous.map(|v|&v["id"]),"revision":previous.map(|v|&v["revision"]),
@@ -298,7 +298,7 @@ impl Console {
                 (_, true) => "이력 남기고 교체",
                 (_, false) => "완전 교체",
             };
-            buttons = buttons.child(self.button(label, cx, move |s, w, c| {
+            let button = self.button(label, cx, move |s, w, c| {
                 let mut args = request.clone();
                 args["key"] = json!(key());
                 let apply = move |store: &Store| {
@@ -320,12 +320,22 @@ impl Console {
                     );
                 }
                 Ok(())
-            }));
+            });
+            buttons = buttons.child(if archive {
+                button.primary()
+            } else {
+                button.danger()
+            });
         }
         buttons
     }
 
     fn capture(&mut self, w: &mut Window, cx: &mut Cx) {
+        self.ui.advanced = false;
+        self.ui.picks = Value::Null;
+        let available =
+            f32::from(w.viewport_size().width) - if self.ui.compact { 216. } else { 566. };
+        let preview_width = available.clamp(240., 800.) as u32;
         let handle = hwnd(w);
         unsafe {
             ShowWindow(handle as _, SW_HIDE);
@@ -334,7 +344,7 @@ impl Console {
         let capture = cx.background_executor().spawn(async move {
             std::thread::sleep(std::time::Duration::from_millis(250));
             let image = native::capture()?;
-            let thumbnail = image.thumbnail(800, 320);
+            let thumbnail = image.thumbnail(preview_width, 480);
             let preview_size = size(px(thumbnail.width() as f32), px(thumbnail.height() as f32));
             let mut png = std::io::Cursor::new(Vec::new());
             thumbnail
@@ -359,7 +369,10 @@ impl Console {
                          },w,c);
                         let form = s.form.as_mut().unwrap();
                         let editor = form.editor.clone();
+                        let title=c.new(|c|InputState::new(w,c).default_value("화면 캡처"));
+                        c.observe(&editor,|_,_,c|c.notify()).detach();
                         form.preview = Some(c.new(|_| CropPreview {
+                            title,task_name:String::new(),
                             picture: Arc::new(Image::from_bytes(ImageFormat::Png,png)),
                             size: preview_size, original, editor,
                             origin: Default::default(), start: None, end: None, dragging:false,
@@ -372,6 +385,128 @@ impl Console {
         }).detach();
     }
 
+    pub fn capture_view(&self, form: &Form, preview: &Entity<CropPreview>, cx: &Cx) -> Div {
+        let crop = preview.read(cx);
+        let v: Value = serde_yaml_ng::from_str(&form.editor.read(cx).value()).unwrap_or_default();
+        let mut side = panel(cx).child(section("저장 옵션"));
+        if !self.ui.advanced {
+            side = side
+                .child("제목")
+                .child(Input::new(&crop.title))
+                .child(format!(
+                    "연결 업무  ·  {}",
+                    if v["task"].is_null() {
+                        "없음"
+                    } else if crop.task_name.is_empty() {
+                        "ID 지정"
+                    } else {
+                        &crop.task_name
+                    }
+                ))
+                .child(self.picker(cx));
+            for task in std::iter::once(&Value::Null).chain(workspace::rows(&self.ui.picks)) {
+                let title = text(task, "title").to_owned();
+                let id = task["id"].clone();
+                side = side.child(self.button(
+                    if id.is_null() {
+                        "연결 안 함".into()
+                    } else {
+                        title.clone()
+                    },
+                    cx,
+                    move |s, w, c| {
+                        let form = s.form.as_ref().unwrap();
+                        let mut data: Value =
+                            serde_yaml_ng::from_str(&form.editor.read(c).value())?;
+                        ensure!(data.is_object(), "캡처 설정은 YAML 맵이어야 합니다");
+                        data["task"] = id.clone();
+                        let yaml = serde_yaml_ng::to_string(&data)?;
+                        form.editor.update(c, |e, c| e.set_value(yaml, w, c));
+                        form.preview
+                            .as_ref()
+                            .unwrap()
+                            .update(c, |p, _| p.task_name = title.clone());
+                        s.ui.picks = Value::Null;
+                        Ok(())
+                    },
+                ));
+            }
+        }
+        side = side.child(
+            self.button(
+                if self.ui.advanced {
+                    "일반 입력"
+                } else {
+                    "고급 좌표 · YAML"
+                },
+                cx,
+                |s, w, c| {
+                    let form = s.form.as_ref().unwrap();
+                    let crop = form.preview.as_ref().unwrap();
+                    let data = form.capture_values(s.ui.advanced, c)?;
+                    if s.ui.advanced {
+                        crop.update(c, |p, c| {
+                            p.task_name.clear();
+                            p.title.update(c, |e, c| {
+                                e.set_value(text(&data, "title").to_owned(), w, c)
+                            });
+                        });
+                    } else {
+                        let yaml = serde_yaml_ng::to_string(&data)?;
+                        form.editor.update(c, |e, c| e.set_value(yaml, w, c));
+                    }
+                    s.ui.advanced = !s.ui.advanced;
+                    Ok(())
+                },
+            )
+            .ghost(),
+        );
+        if self.ui.advanced {
+            side = side.child(Textarea::new(&form.editor));
+        }
+        side = side.child(
+            toolbar()
+                .child(
+                    self.button("캡처 저장", cx, |s, w, c| {
+                        let f = s.form.as_ref().unwrap();
+                        let input = serde_yaml_ng::to_string(&f.capture_values(s.ui.advanced, c)?)?;
+                        let apply = f.apply.clone();
+                        s.submit(move |store| apply(store, &input), w, c);
+                        Ok(())
+                    })
+                    .primary(),
+                )
+                .child(
+                    self.button("취소", cx, |s, _, _| {
+                        s.form = None;
+                        Ok(())
+                    })
+                    .ghost(),
+                ),
+        );
+        let main = stack()
+            .min_w_0()
+            .child(section("영역 캡처"))
+            .child(muted("저장할 부분을 드래그하세요.", cx))
+            .child(preview.clone())
+            .child(muted(
+                format!(
+                    "원본 {} × {}    ·    x {}   y {}    ·    선택 {} × {} px",
+                    crop.original.0, crop.original.1, v["x"], v["y"], v["width"], v["height"]
+                ),
+                cx,
+            ));
+        if self.ui.compact {
+            stack().child(main).child(side)
+        } else {
+            div()
+                .flex()
+                .items_start()
+                .gap_4()
+                .child(main.flex_1())
+                .child(side.w(px(300.)).flex_shrink_0())
+        }
+    }
     pub fn capture_actions(&self, cx: &Cx) -> Div {
         let mut bar = toolbar().child(self.button("화면 캡처", cx, |s, w, c| {
             s.capture(w, c);
@@ -412,7 +547,33 @@ impl Console {
     }
 }
 
+impl Form {
+    fn capture_values(&self, advanced: bool, c: &Cx) -> Result<Value> {
+        let mut data: Value = serde_yaml_ng::from_str(&self.editor.read(c).value())?;
+        ensure!(data.is_object(), "캡처 설정은 YAML 맵이어야 합니다");
+        if !advanced {
+            data["title"] = json!(
+                self.preview
+                    .as_ref()
+                    .unwrap()
+                    .read(c)
+                    .title
+                    .read(c)
+                    .value()
+                    .to_string()
+            );
+        }
+        ensure!(
+            !text(&data, "title").trim().is_empty(),
+            "캡처 제목을 입력하세요"
+        );
+        Ok(data)
+    }
+}
+
 pub struct CropPreview {
+    title: Entity<InputState>,
+    task_name: String,
     picture: Arc<Image>,
     size: Size<Pixels>,
     original: (u32, u32),
@@ -506,7 +667,32 @@ impl Render for CropPreview {
                 gpui_kit::MouseButton::Left,
                 c.listener(|s, e: &MouseUpEvent, w, c| s.finish(e.position, w, c)),
             );
-        if let (Some(a), Some(b)) = (self.start, self.end) {
+        let chosen = if self.dragging {
+            self.start.zip(self.end)
+        } else {
+            serde_yaml_ng::from_str::<Value>(&self.editor.read(c).value())
+                .ok()
+                .and_then(|v| {
+                    let x = v["x"].as_u64()? as f32;
+                    let y = v["y"].as_u64()? as f32;
+                    let width = v["width"].as_u64()? as f32;
+                    let height = v["height"].as_u64()? as f32;
+                    let scale = |a: f32, b: f32| {
+                        point(
+                            self.size.width * (a / self.original.0 as f32),
+                            self.size.height * (b / self.original.1 as f32),
+                        )
+                    };
+                    if x + width > self.original.0 as f32
+                        || y + height > self.original.1 as f32
+                        || (width == self.original.0 as f32 && height == self.original.1 as f32)
+                    {
+                        return None;
+                    }
+                    Some((scale(x, y), scale(x + width, y + height)))
+                })
+        };
+        if let Some((a, b)) = chosen {
             frame = frame.child(
                 div()
                     .absolute()
@@ -515,7 +701,7 @@ impl Render for CropPreview {
                     .w(a.x.max(b.x) - a.x.min(b.x))
                     .h(a.y.max(b.y) - a.y.min(b.y))
                     .border_2()
-                    .border_color(rgb(0x37a5ff)),
+                    .border_color(c.theme().ring),
             );
         }
         div().id("capture-preview").overflow_x_scroll().child(frame)
