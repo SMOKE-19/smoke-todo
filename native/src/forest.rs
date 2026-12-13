@@ -42,6 +42,7 @@ pub fn theme(mode: ThemeMode, window: Option<&mut Window>, cx: &mut App) {
         c.muted_foreground = color("muted");
         c.border = color("line");
         c.input = color("strong");
+        c.skeleton = c.input;
         c.sidebar_border = c.border;
         c.accent = color("accent-bg");
         c.accent_foreground = color("accent");
@@ -361,7 +362,15 @@ impl Console {
                 .child(muted("/", cx));
         }
         let crumb = div().child(self.page.title());
-        bar = bar.child(div().flex_1().min_w_0().flex().child(crumb.truncate()));
+        bar = bar
+            .child(div().flex_1().min_w_0().flex().child(crumb.truncate()))
+            .child(
+                self.button(">_  터미널", cx, |s, w, c| {
+                    s.toggle_terminal(w, c);
+                    Ok(())
+                })
+                .ghost(),
+            );
         let detail = self.page.task_id().is_some();
         let mut heading = toolbar().child(label).child(div().flex_1());
         if matches!(self.page, Page::Today | Page::Board(_) | Page::Tree(_)) {

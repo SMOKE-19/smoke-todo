@@ -1,4 +1,5 @@
 use super::*;
+use gpui_kit::component::skeleton::Skeleton;
 use smoke_todo_core::{
     Settings,
     opencode::{self, DEFAULT_MODEL, MAX_MODELS, McpServer},
@@ -55,29 +56,6 @@ impl Search {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{Search, Settings};
-
-    #[test]
-    fn model_switch_wraps_and_survives_unrelated_settings() {
-        let mut settings = Settings::default();
-        let mut search = Search::new(&settings);
-        assert_eq!(search.current(), None);
-        for models in [vec!["a/1", "b/2"], vec!["c/3", "opencode", "b/2"]] {
-            settings.opencode.search_models = models.iter().map(|id| id.to_string()).collect();
-            search.sync(&settings);
-            for &model in &models {
-                assert_eq!(search.current(), Some(model));
-                search.advance();
-                settings.capture_auto_save = !settings.capture_auto_save;
-                search.sync(&settings);
-            }
-            assert_eq!(search.current(), Some(models[0]));
-        }
-    }
-}
-
 pub(super) struct Editor {
     chosen: Vec<String>,
     catalog: Vec<String>,
@@ -87,8 +65,8 @@ pub(super) struct Editor {
     server: Entity<InputState>,
     tool: Entity<InputState>,
     agent: Entity<InputState>,
-    busy: bool,
-    status: String,
+    model_status: Option<String>,
+    server_status: Option<String>,
     visible: usize,
     loaded_dir: Option<String>,
 }
@@ -153,8 +131,8 @@ impl Console {
             chosen,
             catalog: vec![],
             servers: vec![],
-            busy: false,
-            status: String::new(),
+            model_status: Some(String::new()),
+            server_status: Some(String::new()),
             visible: 60,
             loaded_dir: None,
             query: input("모델 ID 검색", String::new()),
@@ -179,27 +157,31 @@ impl Console {
         let Some(edit) = self.oc.editor.as_mut() else {
             return Ok(());
         };
-        if edit.busy {
+        if edit.loading() {
             return Ok(());
         }
         let dir = edit.directory.read(cx).value().trim().to_owned();
         settings.opencode.directory.clone_from(&dir);
         settings.opencode.validate_search()?;
         let ticket = edit.query.entity_id();
-        edit.busy = true;
+        edit.model_status = None;
+        edit.server_status = None;
         edit.visible = 60;
-        edit.loaded_dir = None;
+        edit.loaded_dir = Some(dir);
         edit.catalog.clear();
         edit.servers.clear();
-        edit.status.clear();
         let root = self.store.root().to_owned();
-        let job = cx.background_executor().spawn(async move {
-            let models = opencode::models(&root, settings.opencode.clone());
-            let servers = opencode::servers(&root, &settings);
-            (models, servers)
-        });
+        let model_root = root.clone();
+        let config = settings.opencode.clone();
+        let models = cx
+            .background_executor()
+            .spawn(async move { opencode::models(&model_root, config) });
+        let servers = cx
+            .background_executor()
+            .spawn(async move { opencode::servers(&root, &settings) });
+        // A slow MCP server must not hold back the model picker.
         cx.spawn(async move |weak, cx| {
-            let (models, servers) = job.await;
+            let result = models.await;
             let _ = weak.update(cx, |s, c| {
                 let Some(edit) =
                     s.oc.editor
@@ -208,35 +190,38 @@ impl Console {
                 else {
                     return;
                 };
-                edit.busy = false;
-                if edit.directory.read(c).value().trim() != dir {
-                    edit.status = "작업 폴더가 변경되었습니다. 다시 조회하세요.".into();
-                } else {
-                    edit.loaded_dir = Some(dir);
-                    let mut status = vec![];
-                    match models {
-                        Ok(value) => {
-                            edit.catalog = workspace::rows(&value)
-                                .filter_map(Value::as_str)
-                                .map(str::to_owned)
-                                .collect();
-                            status.push(format!("모델 {}개", edit.catalog.len()));
-                        }
-                        Err(e) => status.push(format!("모델 조회 실패: {e}")),
+                edit.model_status = Some(match result {
+                    Ok(value) => {
+                        edit.catalog = workspace::rows(&value)
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect();
+                        format!("모델 {}개", edit.catalog.len())
                     }
-                    match servers {
-                        Ok(found) => {
-                            status.push(format!(
-                                "MCP {}개 연결 / {}개",
-                                found.iter().filter(|x| x.status == "connected").count(),
-                                found.len()
-                            ));
-                            edit.servers = found;
-                        }
-                        Err(e) => status.push(format!("MCP 조회 실패: {e}")),
+                    Err(e) => format!("모델 조회 실패: {e}"),
+                });
+                c.notify();
+            });
+        })
+        .detach();
+        cx.spawn(async move |weak, cx| {
+            let result = servers.await;
+            let _ = weak.update(cx, |s, c| {
+                let Some(edit) =
+                    s.oc.editor
+                        .as_mut()
+                        .filter(|e| e.query.entity_id() == ticket)
+                else {
+                    return;
+                };
+                edit.server_status = Some(match result {
+                    Ok(found) => {
+                        let connected = found.iter().filter(|x| x.status == "connected").count();
+                        edit.servers = found;
+                        format!("MCP {connected}개 연결 / {}개", edit.servers.len())
                     }
-                    edit.status = status.join(" · ");
-                }
+                    Err(e) => format!("MCP 조회 실패: {e}"),
+                });
                 c.notify();
             });
         })
@@ -275,6 +260,18 @@ impl Console {
 }
 
 impl Editor {
+    fn loading(&self) -> bool {
+        self.model_status.is_none() || self.server_status.is_none()
+    }
+
+    fn placeholders(id: &'static str, widths: &[f32]) -> Div {
+        toolbar().children(widths.iter().enumerate().map(|(i, &width)| {
+            div()
+                .id((id, i))
+                .child(Skeleton::new().w(px(width)).h(px(28.)).rounded(px(6.)))
+        }))
+    }
+
     fn choice(&self, id: &str, s: &Console, cx: &Cx) -> Button {
         let selected = self.chosen.iter().position(|v| v == id);
         let caption = if let Some(i) = selected {
@@ -314,8 +311,9 @@ impl Editor {
         let heading = toolbar()
             .child(section("관련 자료 검색 · OpenCode"))
             .child(div().flex_1())
-            .child(s.button("취소", cx, |s, _, _| {
+            .child(s.button("취소", cx, |s, w, c| {
                 s.oc.editor = None;
+                s.focus.focus(w, c);
                 s.notice.clear();
                 Ok(())
             }))
@@ -329,14 +327,17 @@ impl Editor {
             .is_some_and(|dir| dir != self.directory.read(cx).value().trim());
         let source = panel(cx).child(field("작업 폴더", &self.directory)).child(
             toolbar()
-                .child(s.button("모델·MCP 조회", cx, |s, _, c| s.discover(c)))
+                .child(
+                    s.button("모델·MCP 조회", cx, |s, _, c| s.discover(c))
+                        .loading(self.loading()),
+                )
                 .child(muted(
-                    if self.busy {
-                        "OpenCode 조회 중…"
-                    } else if stale {
+                    if stale {
                         "작업 폴더가 변경되었습니다. 다시 조회하세요."
+                    } else if self.loading() {
+                        "OpenCode 조회 중…"
                     } else {
-                        &self.status
+                        "조회 완료"
                     },
                     cx,
                 )),
@@ -355,8 +356,18 @@ impl Editor {
             .filter(|id| {
                 !self.chosen.iter().any(|v| v == id) && label(id).to_lowercase().contains(&query)
             });
+        let mut empty = true;
         for id in filtered.by_ref().take(self.visible) {
+            empty = false;
             options = options.child(self.choice(id, s, cx));
+        }
+        if !stale && self.model_status.is_none() {
+            options = Self::placeholders(
+                "model-placeholder",
+                &[146., 208., 172., 120., 186., 136., 196., 154.],
+            );
+        } else if empty && !stale && !self.catalog.is_empty() {
+            options = options.child(muted("추가할 수 있는 모델이 없습니다.", cx));
         }
         if filtered.next().is_some() {
             options = options.child(s.button("더 보기", cx, |s, _, _| {
@@ -374,6 +385,14 @@ impl Editor {
             ))
             .child(chosen)
             .child(Input::new(&self.query))
+            .children((!stale).then(|| {
+                muted(
+                    self.model_status
+                        .as_deref()
+                        .unwrap_or("모델 ID를 불러오는 중…"),
+                    cx,
+                )
+            }))
             .child(
                 div()
                     .id("search-models")
@@ -399,12 +418,23 @@ impl Editor {
                 Ok(())
             }));
         }
+        if !stale && self.server_status.is_none() {
+            servers = Self::placeholders("server-placeholder", &[160., 124., 182.]);
+        }
         let router = panel(cx)
             .child(section("RAG 라우터 · MCP"))
             .child(muted(
                 "서버를 선택하거나 등록 이름을 입력하세요. 주소와 인증은 OpenCode에서 관리합니다.",
                 cx,
             ))
+            .children((!stale).then(|| {
+                muted(
+                    self.server_status
+                        .as_deref()
+                        .unwrap_or("MCP 연결 상태를 확인하는 중…"),
+                    cx,
+                )
+            }))
             .child(servers)
             .child(field("MCP 서버", &self.server))
             .child(field("검색 도구", &self.tool))
@@ -415,5 +445,28 @@ impl Editor {
             .child(source)
             .child(models)
             .child(router)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Search, Settings};
+
+    #[test]
+    fn model_switch_wraps_and_survives_unrelated_settings() {
+        let mut settings = Settings::default();
+        let mut search = Search::new(&settings);
+        assert_eq!(search.current(), None);
+        for models in [vec!["a/1", "b/2"], vec!["c/3", "opencode", "b/2"]] {
+            settings.opencode.search_models = models.iter().map(|id| id.to_string()).collect();
+            search.sync(&settings);
+            for &model in &models {
+                assert_eq!(search.current(), Some(model));
+                search.advance();
+                settings.capture_auto_save = !settings.capture_auto_save;
+                search.sync(&settings);
+            }
+            assert_eq!(search.current(), Some(models[0]));
+        }
     }
 }

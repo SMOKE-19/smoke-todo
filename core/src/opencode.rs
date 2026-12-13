@@ -545,9 +545,9 @@ pub(crate) fn validate_executable(value: &str) -> Result<()> {
     Ok(())
 }
 
-struct Cli {
-    path: String,
-    wsl: bool,
+pub struct Cli {
+    pub path: String,
+    pub wsl: bool,
 }
 
 fn staging(root: &Path) -> Result<Scratch> {
@@ -561,9 +561,14 @@ fn staging(root: &Path) -> Result<Scratch> {
 
 /// Resolve the CLI without starting a model request or reading a task.
 pub fn locate(root: &Path, settings: &Settings) -> Result<String> {
-    let scratch = staging(root)?;
-    let cli = resolve(settings, &scratch, &AtomicBool::new(false))?;
+    let cli = executable(root, settings)?;
     Ok(format!("{} · {}", cli.runtime(), cli.path))
+}
+
+/// Resolve the same installation for an interactive OpenCode session.
+pub fn executable(root: &Path, settings: &Settings) -> Result<Cli> {
+    let scratch = staging(root)?;
+    resolve(settings, &scratch, &AtomicBool::new(false))
 }
 
 fn resolve(settings: &Settings, scratch: &Scratch, cancelled: &AtomicBool) -> Result<Cli> {

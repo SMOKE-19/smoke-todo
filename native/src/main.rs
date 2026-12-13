@@ -12,6 +12,7 @@ mod region;
 #[cfg(windows)]
 mod shell;
 mod shortcuts;
+mod terminal;
 mod views;
 mod workspace;
 
@@ -75,6 +76,7 @@ struct Console {
     suggestions: Value,
     duplicates: Value,
     oc: oc::Search,
+    terminal: terminal::Dock,
     keys: shortcuts::Bindings,
     detected_oc: Option<String>,
     #[cfg(windows)]
@@ -142,6 +144,7 @@ impl Console {
             suggestions: Value::Null,
             duplicates: Value::Null,
             oc: oc::Search::new(&settings),
+            terminal: Default::default(),
             keys: shortcuts::Bindings::new(settings.shortcuts),
             detected_oc: None,
             #[cfg(windows)]
@@ -402,6 +405,9 @@ impl Console {
                             s.oc.sync(&settings);
                             if result["oc_saved"] == true {
                                 s.oc.editor = None;
+                                if !s.terminal.focused(w, c) {
+                                    s.focus.focus(w, c);
+                                }
                             }
                             s.keys.saved = settings.shortcuts.clone();
                             if let Some(path) = result["oc_path"].as_str() {
@@ -779,16 +785,29 @@ impl Console {
 impl Render for Console {
     fn render(&mut self, w: &mut Window, cx: &mut Cx) -> impl IntoElement {
         self.button_index.set(0);
-        self.ui.compact = w.viewport_size().width < px(1100.);
-        self.ui.narrow_board = w.viewport_size().width < px(1260.);
+        let width = w.viewport_size().width;
+        let available = width - self.terminal.reserve(width);
+        self.ui.compact = available < px(1100.);
+        self.ui.narrow_board = available < px(1260.);
         let label = div()
             .text_size(px(23.))
             .font_weight(FontWeight::BOLD)
             .child(self.page.title());
         self.layout(label, cx)
+            .children(self.terminal_panel(width, cx))
             .id("workbench")
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, c| {
+                let mods = &e.keystroke.modifiers;
+                if mods.control && !mods.shift && !mods.alt && e.keystroke.key == "`" {
+                    s.toggle_terminal(w, c);
+                    c.stop_propagation();
+                    w.prevent_default();
+                    return;
+                }
+                if s.terminal.focused(w, c) {
+                    return;
+                }
                 if s.saving {
                     return;
                 }
