@@ -105,6 +105,7 @@ pub struct Shell {
     print_screen: Option<print_screen::Registration>,
     manager: GlobalHotKeyManager,
     bindings: HashMap<u32, (HotKey, String)>,
+    unavailable: HashMap<&'static str, String>,
     previous: isize,
 }
 
@@ -198,6 +199,7 @@ impl Shell {
                 print_screen: None,
                 manager,
                 bindings: HashMap::new(),
+                unavailable: HashMap::new(),
                 previous: 0,
             },
             rx,
@@ -250,11 +252,10 @@ impl Shell {
         });
     }
 
-    pub fn apply(&mut self, settings: &smoke_todo_core::Settings) -> Vec<String> {
-        let mut errors = Vec::new();
-        self.release_unused(&settings.shortcuts);
-        for (name, _, _) in GLOBAL {
-            let binding = binding(&settings.shortcuts, name);
+    fn register_shortcuts(&mut self, map: &Map) {
+        self.unavailable.clear();
+        for (name, label, _) in GLOBAL {
+            let binding = binding(map, name);
             if binding.is_empty() {
                 continue;
             }
@@ -267,7 +268,14 @@ impl Shell {
                 Ok(())
             })();
             if let Err(e) = result {
-                errors.push(format!("{binding}: {e}"));
+                let reason = match e.downcast_ref::<global_hotkey::Error>() {
+                    Some(global_hotkey::Error::AlreadyRegistered(_)) => {
+                        "다른 앱에서 사용 중입니다.".to_owned()
+                    }
+                    _ => e.to_string(),
+                };
+                self.unavailable
+                    .insert(name, format!("{label} · {binding} 등록 실패: {reason}"));
             }
         }
         let print = HotKey::new(None, global_hotkey::hotkey::Code::PrintScreen);
@@ -276,9 +284,24 @@ impl Shell {
         } else if self.print_screen.is_none() {
             match print_screen::Registration::install(self.tx.clone(), print.id()) {
                 Ok(registration) => self.print_screen = Some(registration),
-                Err(e) => errors.push(format!("PrtSc 백그라운드 등록 실패: {e}")),
+                Err(e) => {
+                    if let Some((name, _, _)) = GLOBAL.iter().find(|(name, _, _)| {
+                        binding(map, name)
+                            .parse::<HotKey>()
+                            .is_ok_and(|k| k.id() == print.id())
+                    }) {
+                        self.unavailable
+                            .insert(name, format!("PrtSc 백그라운드 등록 실패: {e}"));
+                    }
+                }
             }
         }
+    }
+
+    pub fn apply(&mut self, settings: &smoke_todo_core::Settings) -> Vec<String> {
+        self.release_unused(&settings.shortcuts);
+        self.register_shortcuts(&settings.shortcuts);
+        let mut errors: Vec<_> = self.unavailable.values().cloned().collect();
         let autostart = (|| -> Result<()> {
             let path = std::env::current_exe()?;
             let launch = auto_launch::AutoLaunchBuilder::new()
@@ -320,6 +343,32 @@ pub fn connect(entity: &Entity<Console>, w: &mut Window, cx: &mut App) {
             s.notice = shell.apply(&settings).join("\n");
         }
         s.shell = Some(shell);
+        // Another application may own a shortcut at startup and release it later.
+        // Retry in the tray as well, without reapplying autostart or stealing keys.
+        c.spawn(async move |weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(4))
+                    .await;
+                if weak
+                    .update(cx, |s, c| {
+                        if !s.saving {
+                            s.retry_shortcuts(c);
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        c.observe_window_activation(w, |s, w, c| {
+            if w.is_window_active() && !s.saving {
+                s.retry_shortcuts(c);
+            }
+        })
+        .detach();
         c.spawn_in(w, async move |weak, cx| {
             while let Ok(event) = events.recv().await {
                 if weak
@@ -428,6 +477,44 @@ pub fn connect(entity: &Entity<Console>, w: &mut Window, cx: &mut App) {
 }
 
 impl Console {
+    fn retry_shortcuts(&mut self, cx: &mut Cx) {
+        let Some(shell) = self.shell.as_mut() else {
+            return;
+        };
+        if shell.unavailable.is_empty() {
+            return;
+        }
+        let previous = std::mem::take(&mut shell.unavailable);
+        shell.register_shortcuts(&self.keys.saved);
+        if previous != shell.unavailable {
+            self.notice = self
+                .notice
+                .lines()
+                .filter(|line| !previous.values().any(|error| error == line))
+                .collect::<Vec<_>>()
+                .join("\n");
+            cx.notify();
+        }
+    }
+
+    pub(super) fn shortcut_warning(&self, captures_only: bool, cx: &Cx) -> Option<Div> {
+        let Some(shell) = &self.shell else {
+            return Some(
+                div()
+                    .text_color(cx.theme().danger)
+                    .child("Windows 전역 단축키를 시작하지 못했습니다. 앱을 다시 실행하세요."),
+            );
+        };
+        let errors: Vec<_> = GLOBAL
+            .iter()
+            .filter(|(id, _, _)| !captures_only || matches!(*id, "region" | "capture" | "repeat"))
+            .filter_map(|(id, _, _)| shell.unavailable.get(id).map(String::as_str))
+            .collect();
+        (!errors.is_empty()).then(|| stack()
+            .child(div().text_color(cx.theme().danger).child(errors.join("\n")))
+            .child(muted("자동으로 다시 등록합니다. 다른 앱에서 같은 키를 해제하거나 설정 → 단축키에서 변경하세요.", cx)))
+    }
+
     pub fn paste_button(&self, task: &str, previous: Option<&Value>, cx: &Cx) -> Div {
         let mut buttons = toolbar();
         for archive in [true, false] {
@@ -752,7 +839,10 @@ impl Console {
             );
             Ok(())
         }));
-        stack().child(actions).child(bar)
+        stack()
+            .child(actions)
+            .children(self.shortcut_warning(true, cx))
+            .child(bar)
     }
 }
 

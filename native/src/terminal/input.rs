@@ -65,8 +65,8 @@ impl Session {
         let delta = point - self.bounds.origin;
         let (rows, cols) = self.parser.screen().size();
         (
-            (f32::from(delta.y) / LINE).clamp(0., f32::from(rows.get() - 1)) as u16,
-            (f32::from(delta.x) / CELL).clamp(0., f32::from(cols.get())) as u16,
+            (f32::from(delta.y) / self.line).clamp(0., f32::from(rows.get() - 1)) as u16,
+            (f32::from(delta.x) / self.cell).clamp(0., f32::from(cols.get())) as u16,
         )
     }
 
@@ -106,13 +106,27 @@ impl Session {
         });
     }
 
+    pub(super) fn zoom(&mut self, delta: f32) {
+        self.font_size = if delta == 0. {
+            DEFAULT_SIZE
+        } else {
+            (self.font_size + delta).clamp(10., 32.)
+        };
+    }
+
     pub(super) fn on_key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
         let m = k.modifiers;
         if !self.marked.is_empty() {
             return;
         }
-        if m.control
+        if m.control && !m.alt && matches!(k.key.as_str(), "=" | "+" | "-" | "0") {
+            self.zoom(match k.key.as_str() {
+                "-" => -1.,
+                "0" => 0.,
+                _ => 1.,
+            });
+        } else if m.control
             && k.key == "c"
             && let Some(range) = self.selected()
         {
@@ -206,7 +220,7 @@ impl EntityInputHandler for Session {
     ) -> Option<Bounds<Pixels>> {
         Some(Bounds::new(
             self.origin(self.parser.screen().cursor_position()),
-            size(px(CELL), px(LINE)),
+            size(px(self.cell), px(self.line)),
         ))
     }
     fn character_index_for_point(

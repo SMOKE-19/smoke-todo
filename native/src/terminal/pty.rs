@@ -7,26 +7,34 @@ use std::{
     thread,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Profile {
+    OpenCode,
     #[cfg(windows)]
     Wsl,
     #[cfg(windows)]
     PowerShell,
     #[cfg(unix)]
     Shell,
-    OpenCode,
+}
+
+#[derive(Clone)]
+pub(super) struct Launch {
+    command: CommandBuilder,
+    pub runtime: &'static str,
 }
 
 impl Profile {
+    #[cfg(windows)]
+    pub(super) const LOCAL: Self = Self::PowerShell;
+    #[cfg(unix)]
+    pub(super) const LOCAL: Self = Self::Shell;
+
     pub const ALL: &'static [Self] = &[
-        #[cfg(windows)]
-        Self::PowerShell,
+        Self::OpenCode,
         #[cfg(windows)]
         Self::Wsl,
-        #[cfg(unix)]
-        Self::Shell,
-        Self::OpenCode,
+        Self::LOCAL,
     ];
 
     pub fn name(self) -> &'static str {
@@ -41,7 +49,7 @@ impl Profile {
         }
     }
 
-    fn command(self, store: &Store) -> Result<CommandBuilder> {
+    pub fn prepare(self, store: &Store) -> Result<Launch> {
         // Keep a normal drive-letter path for PowerShell and wsl.exe --cd.
         let root = std::path::absolute(store.root())?;
         #[cfg(windows)]
@@ -66,11 +74,16 @@ impl Profile {
             cmd.arg(&root);
             cmd
         };
+        let mut runtime = self.name();
         let mut cmd = match self {
             #[cfg(windows)]
             Self::PowerShell => ps(),
             #[cfg(windows)]
-            Self::Wsl => wsl(&store.settings()?.opencode.wsl_distribution),
+            Self::Wsl => {
+                let distribution = store.settings()?.opencode.wsl_distribution;
+                smoke_todo_core::opencode::check_wsl_shell(&root, &distribution)?;
+                wsl(&distribution)
+            }
             #[cfg(unix)]
             Self::Shell => {
                 CommandBuilder::new(std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into()))
@@ -78,8 +91,16 @@ impl Profile {
             Self::OpenCode => {
                 let settings = store.settings()?;
                 let cli = smoke_todo_core::opencode::executable(&root, &settings)?;
+                runtime = cli.runtime();
                 #[cfg(unix)]
-                let mut cmd = CommandBuilder::new(cli.path);
+                let mut cmd = {
+                    use std::os::unix::fs::PermissionsExt;
+                    anyhow::ensure!(
+                        std::fs::metadata(&cli.path)?.permissions().mode() & 0o111 != 0,
+                        "OpenCode 실행 권한을 확인하세요."
+                    );
+                    CommandBuilder::new(cli.path)
+                };
                 #[cfg(windows)]
                 let cmd = if cli.wsl {
                     let mut cmd = wsl(&settings.opencode.wsl_distribution);
@@ -107,7 +128,10 @@ impl Profile {
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         cmd.env("SMOKE_TODO_DATA", &root);
-        Ok(cmd)
+        Ok(Launch {
+            command: cmd,
+            runtime,
+        })
     }
 }
 
@@ -124,15 +148,13 @@ pub(super) enum Output {
 
 pub(super) fn start(
     profile: Profile,
-    store: Store,
+    launch: Launch,
     size: PtySize,
 ) -> (mpsc::Sender<Input>, async_channel::Receiver<Output>) {
     let (input, commands) = mpsc::channel();
     let (events, output) = async_channel::bounded(32);
     thread::spawn(move || {
-        let command = profile.command(&store);
-        drop(store);
-        let result = command.and_then(|cmd| run(cmd, size, commands, &events));
+        let result = run(launch.command, size, commands, &events);
         let message = match result {
             Ok(status) => format!("세션 종료 · {status}"),
             Err(err) => format!("{} 연결 실패: {err}", profile.name()),
@@ -223,8 +245,8 @@ impl vt100::Callbacks for Replies {
 
     fn unhandled_osc(&mut self, _: &mut vt100::Screen, args: &[&[u8]]) {
         match args {
-            [b"10", b"?"] => self.0.push_str("\x1b]10;rgb:dddd/e8e8/e2e2\x1b\\"),
-            [b"11", b"?"] => self.0.push_str("\x1b]11;rgb:1010/1616/1717\x1b\\"),
+            [b"10", b"?"] => self.0.push_str("\x1b]10;rgb:cccc/cccc/cccc\x1b\\"),
+            [b"11", b"?"] => self.0.push_str("\x1b]11;rgb:0c0c/0c0c/0c0c\x1b\\"),
             _ => {}
         }
     }
@@ -242,7 +264,9 @@ mod tests {
     fn interactive_shell_uses_workspace_and_accepts_input() {
         let root = std::env::temp_dir().join(format!("Smoke Todo 한글 {}", uuid::Uuid::new_v4()));
         let store = Store::open(root.clone()).unwrap();
-        let (tx, rx) = start(Profile::ALL[0], store, PtySize::default());
+        let shell = Profile::LOCAL.prepare(&store).unwrap();
+        drop(store);
+        let (tx, rx) = start(Profile::LOCAL, shell, PtySize::default());
         let mut parser = vt100::Parser::new_with_callbacks(
             vt100::Parser::DEFAULT_ROWS,
             vt100::Parser::DEFAULT_COLS,

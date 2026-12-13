@@ -4,24 +4,92 @@ mod paint;
 mod pty;
 
 use super::*;
+use gpui_kit::component::{Disableable, button::ButtonCustomVariant};
 use portable_pty::PtySize;
-use pty::{Input as PtyInput, Output, Profile, Replies};
+use pty::{Input as PtyInput, Launch, Output, Profile, Replies};
 use std::sync::mpsc::Sender;
 
-const CELL: f32 = 8.;
-const LINE: f32 = 19.;
-const BACKGROUND: u32 = 0x101617;
+const BACKGROUND: u32 = 0x0c0c0c;
+const DEFAULT_SIZE: f32 = 14.;
 type Position = (u16, u16);
+
+pub(super) fn load_fonts(cx: &App) {
+    use std::borrow::Cow;
+    let fonts: &[&'static [u8]] = &[
+        include_bytes!("../fonts/CascadiaMono-Regular.ttf"),
+        include_bytes!("../fonts/CascadiaMono-Bold.ttf"),
+        include_bytes!("../fonts/CascadiaMono-Italic.ttf"),
+        include_bytes!("../fonts/CascadiaMono-BoldItalic.ttf"),
+        include_bytes!("../fonts/JetBrainsMono-Regular.ttf"),
+        include_bytes!("../fonts/JetBrainsMono-Bold.ttf"),
+        include_bytes!("../fonts/JetBrainsMono-Italic.ttf"),
+        include_bytes!("../fonts/JetBrainsMono-BoldItalic.ttf"),
+    ];
+    if let Err(error) = cx
+        .text_system()
+        .add_fonts(fonts.iter().copied().map(Cow::Borrowed).collect())
+    {
+        eprintln!("터미널 글꼴을 불러오지 못했습니다: {error}");
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+enum Typeface {
+    #[default]
+    Cascadia,
+    JetBrains,
+}
+
+impl Typeface {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Cascadia => "Cascadia Mono",
+            Self::JetBrains => "JetBrains Mono",
+        }
+    }
+    fn next(self) -> Self {
+        match self {
+            Self::Cascadia => Self::JetBrains,
+            Self::JetBrains => Self::Cascadia,
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Dock {
+    face: Typeface,
     tabs: Vec<(Profile, Entity<Session>)>,
     active: Option<Profile>,
+    launchers: HashMap<Profile, Result<Launch>>,
+    generation: u64,
     visible: bool,
     expanded: bool,
 }
 
 impl Dock {
+    pub fn new(store: &Store) -> Self {
+        let saved = std::fs::read_to_string(store.root().join("terminal-font")).unwrap_or_default();
+        let face = if saved.trim() == Typeface::JetBrains.name() {
+            Typeface::JetBrains
+        } else {
+            Typeface::Cascadia
+        };
+        Self {
+            face,
+            ..Self::default()
+        }
+    }
+
+    fn preferred(&self) -> Option<Profile> {
+        for &profile in Profile::ALL {
+            // A pending higher-priority probe must not lose to a faster shell.
+            if self.launchers.get(&profile)?.is_ok() {
+                return Some(profile);
+            }
+        }
+        None
+    }
+
     fn current(&self) -> Option<&Entity<Session>> {
         self.tabs
             .iter()
@@ -46,14 +114,49 @@ impl Dock {
 }
 
 impl Console {
-    fn activate_tab(&mut self, profile: Profile, w: &mut Window, cx: &mut Cx) {
-        self.keys.recording = None;
-        self.terminal.visible = true;
-        self.terminal.active = Some(profile);
-        if self.terminal.current().is_none() {
-            let tab = cx.new(|c| Session::new(profile, self.store.clone(), c));
-            self.terminal.tabs.push((profile, tab));
+    pub(super) fn check_terminals(&mut self, w: &Window, cx: &mut Cx) {
+        if !self.terminal.visible {
+            return;
         }
+        self.terminal.generation += 1;
+        let generation = self.terminal.generation;
+        self.terminal.launchers.clear();
+        for &profile in Profile::ALL {
+            let store = self.store.clone();
+            let job = cx
+                .background_executor()
+                .spawn(async move { profile.prepare(&store) });
+            cx.spawn_in(w, async move |weak, cx| {
+                let result = job.await;
+                let _ = weak.update_in(cx, |s, w, c| {
+                    let dock = &mut s.terminal;
+                    if !dock.visible || dock.generation != generation {
+                        return;
+                    }
+                    dock.launchers.insert(profile, result);
+                    if dock.active.is_none()
+                        && let Some(first) = dock.preferred()
+                    {
+                        s.activate_tab(first, w, c);
+                    }
+                    c.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    fn activate_tab(&mut self, profile: Profile, w: &mut Window, cx: &mut Cx) {
+        let dock = &mut self.terminal;
+        if !dock.tabs.iter().any(|(p, _)| *p == profile) {
+            let Some(Ok(launch)) = dock.launchers.get(&profile) else {
+                return;
+            };
+            let tab = cx.new(|c| Session::new(profile, launch.clone(), dock.face, c));
+            dock.tabs.push((profile, tab));
+        }
+        self.keys.recording = None;
+        dock.active = Some(profile);
         self.terminal
             .current()
             .unwrap()
@@ -68,10 +171,15 @@ impl Console {
         if self.terminal.visible {
             self.terminal.visible = false;
             self.focus.focus(w, cx);
-            cx.notify();
         } else {
-            self.activate_tab(self.terminal.active.unwrap_or(Profile::ALL[0]), w, cx);
+            self.keys.recording = None;
+            self.terminal.visible = true;
+            if let Some(tab) = self.terminal.current() {
+                tab.read(cx).focus.clone().focus(w, cx);
+            }
+            self.check_terminals(w, cx);
         }
+        cx.notify();
     }
 
     fn close_tab(&mut self, w: &mut Window, cx: &mut Cx) {
@@ -85,22 +193,59 @@ impl Console {
         }
     }
 
+    pub(super) fn terminal_shortcut(
+        &mut self,
+        key: &Keystroke,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) -> bool {
+        let m = key.modifiers;
+        if !m.control || m.alt || m.platform {
+            return false;
+        }
+        match key.key.as_str() {
+            "w" if m.shift => self.close_tab(w, cx),
+            "tab" => {
+                let mut open = Profile::ALL
+                    .iter()
+                    .copied()
+                    .filter(|p| self.terminal.tabs.iter().any(|(q, _)| q == p))
+                    .collect::<Vec<_>>();
+                if m.shift {
+                    open.reverse();
+                }
+                if let Some(i) = open.iter().position(|p| Some(*p) == self.terminal.active) {
+                    self.activate_tab(open[(i + 1) % open.len()], w, cx);
+                }
+            }
+            _ => return false,
+        }
+        cx.notify();
+        true
+    }
+
     pub(super) fn terminal_panel(&self, width: Pixels, cx: &Cx) -> Option<Div> {
         let dock = &self.terminal;
         if !dock.visible {
             return None;
         }
-        let tab = dock.current()?;
+        let tab = dock.current();
+        let tab_style = ButtonCustomVariant::new(cx)
+            .foreground(rgb(0xf3f3f3).into())
+            .hover(rgb(0x393939).into())
+            .active(rgb(0x474747).into());
         let mut tabs = toolbar()
-            .gap_1()
-            .px_2()
-            .py_1()
+            .gap_0()
+            .px_1()
+            .pt_1()
             .flex_shrink_0()
-            .bg(cx.theme().sidebar);
+            .bg(rgb(0x242424));
         for &profile in Profile::ALL {
             let active = Some(profile) == dock.active;
             let opened = dock.tabs.iter().any(|(p, _)| *p == profile);
-            let label = if opened {
+            let launcher = dock.launchers.get(&profile);
+            let enabled = opened || matches!(launcher, Some(Ok(_)));
+            let label = if opened || !enabled {
                 profile.name().to_owned()
             } else {
                 format!("＋ {}", profile.name())
@@ -109,11 +254,40 @@ impl Console {
                 s.activate_tab(profile, w, c);
                 Ok(())
             });
-            tabs = tabs.child(if active {
-                button.primary()
+            let button = if !enabled {
+                let hint = if launcher.is_none() {
+                    "실행 환경 확인 중…"
+                } else if profile == Profile::OpenCode {
+                    "설정에서 OpenCode 실행 파일 경로를 확인하세요."
+                } else {
+                    "셸을 시작할 수 없습니다. 설치 및 실행 환경을 확인하세요."
+                };
+                button
+                    .custom(tab_style)
+                    .disabled(true)
+                    .tab_stop(false)
+                    .tooltip(hint)
             } else {
-                button.ghost()
-            });
+                button.custom(tab_style)
+            };
+            let mut item = div()
+                .flex()
+                .items_center()
+                .h(px(32.))
+                .px_1()
+                .rounded_t_md()
+                .child(button);
+            if active {
+                item = item.bg(rgb(BACKGROUND)).child(
+                    self.button("×", cx, |s, w, c| {
+                        s.close_tab(w, c);
+                        Ok(())
+                    })
+                    .custom(tab_style)
+                    .tooltip("탭 종료 · Ctrl+Shift+W"),
+                );
+            }
+            tabs = tabs.child(item);
         }
         tabs = tabs
             .child(div().flex_1())
@@ -129,14 +303,14 @@ impl Console {
                         Ok(())
                     },
                 )
-                .ghost(),
+                .custom(tab_style),
             )
             .child(
                 self.button("숨기기", cx, |s, w, c| {
                     s.toggle_terminal(w, c);
                     Ok(())
                 })
-                .ghost(),
+                .custom(tab_style),
             );
         let footer = toolbar()
             .px_2()
@@ -144,13 +318,13 @@ impl Console {
             .py_1()
             .flex_shrink_0()
             .bg(cx.theme().sidebar)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .child(muted("시작 위치 · Smoke Todo 데이터", cx)),
-            )
+            .child(div().flex_1().min_w_0().truncate().child(muted(
+                tab.map_or_else(
+                    || "연결 준비".to_owned(),
+                    |tab| tab.read(cx).runtime.to_owned(),
+                ),
+                cx,
+            )))
             .child(
                 self.button("경로 복사", cx, |s, _, c| {
                     c.write_to_clipboard(ClipboardItem::new_string(
@@ -161,10 +335,11 @@ impl Console {
                 .ghost(),
             )
             .child(
-                self.button("새로고침", cx, |s, _, c| {
+                self.button("새로고침", cx, |s, w, c| {
                     let settings = s.store.settings()?;
                     s.oc.sync(&settings);
                     s.detected_oc = None;
+                    s.check_terminals(w, c);
                     if s.keys.saved != settings.shortcuts {
                         s.keys.saved = settings.shortcuts.clone();
                         #[cfg(windows)]
@@ -180,10 +355,25 @@ impl Console {
                 .ghost(),
             )
             .child(
-                self.button("탭 종료", cx, |s, w, c| {
-                    s.close_tab(w, c);
+                self.button(dock.face.name(), cx, |s, w, c| {
+                    let face = s.terminal.face.next();
+                    std::fs::write(s.store.root().join("terminal-font"), face.name())?;
+                    s.terminal.face = face;
+                    for (_, tab) in &s.terminal.tabs {
+                        tab.update(c, |tab, c| {
+                            tab.face = face;
+                            c.notify();
+                        });
+                    }
+                    if let Some(tab) = s.terminal.current() {
+                        tab.read(c).focus.clone().focus(w, c);
+                    }
                     Ok(())
                 })
+                .tooltip(format!(
+                    "{}로 전환 · Ctrl + / − / 0으로 크기 조절",
+                    dock.face.next().name()
+                ))
                 .ghost(),
             );
         let reserved = dock.reserve(width);
@@ -195,7 +385,19 @@ impl Console {
             .border_l_1()
             .border_color(cx.theme().border)
             .child(tabs)
-            .child(tab.clone())
+            .children(tab.cloned())
+            .children(tab.is_none().then(|| {
+                let message = if dock.launchers.len() < Profile::ALL.len() {
+                    "터미널 실행 환경 확인 중…"
+                } else {
+                    "실행할 수 있는 터미널이 없습니다. 설치 후 새로고침하세요."
+                };
+                div()
+                    .flex_1()
+                    .p_3()
+                    .text_color(rgb(0xdde8e2))
+                    .child(message)
+            }))
             .child(footer);
         if reserved > px(0.) {
             panel = panel.w(reserved);
@@ -216,6 +418,11 @@ impl Console {
 }
 
 struct Session {
+    face: Typeface,
+    font_size: f32,
+    cell: f32,
+    line: f32,
+    runtime: &'static str,
     focus: FocusHandle,
     input: Sender<PtyInput>,
     parser: vt100::Parser<Replies>,
@@ -226,13 +433,14 @@ struct Session {
 }
 
 impl Session {
-    fn new(profile: Profile, store: Store, cx: &mut Context<Self>) -> Self {
+    fn new(profile: Profile, launch: Launch, face: Typeface, cx: &mut Context<Self>) -> Self {
         let size = PtySize {
             rows: 30,
             cols: 80,
             ..Default::default()
         };
-        let (input, output) = pty::start(profile, store, size);
+        let runtime = launch.runtime;
+        let (input, output) = pty::start(profile, launch, size);
         cx.spawn(async move |weak, c| {
             while let Ok(event) = output.recv().await {
                 let result = weak.update(c, |tab, c| {
@@ -254,6 +462,11 @@ impl Session {
         })
         .detach();
         Self {
+            face,
+            font_size: DEFAULT_SIZE,
+            cell: 8.,
+            line: 18.,
+            runtime,
             focus: cx.focus_handle(),
             input,
             parser: vt100::Parser::new_with_callbacks(
@@ -287,8 +500,8 @@ impl Session {
 
     fn resize(&mut self, bounds: Bounds<Pixels>) {
         self.bounds = bounds;
-        let rows = (f32::from(bounds.size.height) / LINE).clamp(2., 300.) as u16;
-        let cols = (f32::from(bounds.size.width) / CELL).clamp(8., 500.) as u16;
+        let rows = (f32::from(bounds.size.height) / self.line).clamp(2., 300.) as u16;
+        let cols = (f32::from(bounds.size.width) / self.cell).clamp(8., 500.) as u16;
         let size = (rows.try_into().unwrap(), cols.try_into().unwrap());
         if self.parser.screen().size() != size {
             self.selection = None;
@@ -303,7 +516,15 @@ impl Session {
 }
 
 impl Render for Session {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let scale = w.scale_factor();
+        let text = cx.text_system();
+        let font_id = text.resolve_font(&font(self.face.name()));
+        let advance = text
+            .em_advance(font_id, px(self.font_size))
+            .unwrap_or(px(self.font_size * 0.6));
+        self.cell = (f32::from(advance) * scale).round() / scale;
+        self.line = (self.font_size * 1.3 * scale).round() / scale;
         let view = cx.entity();
         let paint = view.clone();
         div()
@@ -334,8 +555,12 @@ impl Render for Session {
                 }
             }))
             .on_scroll(cx.listener(|s, e: &ScrollEvent, _, c| {
-                let dy = f32::from(e.delta.pixel_delta(px(LINE)).y);
-                s.scroll((dy / LINE).round() as i32);
+                let dy = f32::from(e.delta.pixel_delta(px(s.line)).y);
+                if e.modifiers.control {
+                    s.zoom(dy.signum());
+                } else {
+                    s.scroll((dy / s.line).round() as i32);
+                }
                 c.stop_propagation();
                 c.notify();
             }))
@@ -364,5 +589,56 @@ impl Render for Session {
                     .text_color(rgb(0x90e4bc))
                     .child(message.clone())
             }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Dock, Profile, Store, key};
+    #[cfg(windows)]
+    use super::{command, json};
+
+    #[test]
+    fn faster_shell_cannot_preempt_opencode_or_a_pending_wsl_probe() {
+        let root = std::env::temp_dir().join(format!("terminal-order-{}", key()));
+        let store = Store::open(root.clone()).unwrap();
+        let local = Profile::LOCAL.prepare(&store).unwrap();
+        let mut dock = Dock::default();
+        dock.launchers.insert(Profile::LOCAL, Ok(local.clone()));
+        assert_eq!(dock.preferred(), None);
+        dock.launchers.insert(Profile::OpenCode, Ok(local.clone()));
+        assert_eq!(dock.preferred(), Some(Profile::OpenCode));
+        dock.launchers
+            .insert(Profile::OpenCode, Err(anyhow::anyhow!("missing CLI")));
+        #[cfg(windows)]
+        {
+            assert_eq!(dock.preferred(), None);
+            dock.launchers.insert(Profile::Wsl, Ok(local));
+            assert_eq!(dock.preferred(), Some(Profile::Wsl));
+            dock.launchers
+                .insert(Profile::Wsl, Err(anyhow::anyhow!("missing distribution")));
+        }
+        assert_eq!(dock.preferred(), Some(Profile::LOCAL));
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unavailable_distribution_and_explicit_cli_do_not_prepare_launchers() {
+        let root = std::env::temp_dir().join(format!("terminal-missing-{}", key()));
+        let store = Store::open(root.clone()).unwrap();
+        let mut settings = store.settings().unwrap();
+        settings.opencode.executable = root.join("missing.exe").to_string_lossy().into_owned();
+        settings.opencode.wsl_distribution = format!("missing-{}", key());
+        command(&store, "save_settings", json!({"settings":settings})).unwrap();
+        assert!(Profile::OpenCode.prepare(&store).is_err());
+        assert!(Profile::Wsl.prepare(&store).is_err());
+        assert_eq!(
+            Profile::PowerShell.prepare(&store).unwrap().runtime,
+            "PowerShell"
+        );
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

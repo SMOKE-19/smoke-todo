@@ -136,7 +136,7 @@ fn capture_windows(rect: Area, select: bool) -> Result<Option<(DynamicImage, Are
                 {
                     rgba.extend_from_slice(&row[offset..offset + row_size]);
                 }
-                for pixel in rgba.chunks_exact_mut(4) {
+                for pixel in rgba.as_chunks_mut::<4>().0 {
                     pixel.swap(0, 2);
                     pixel[3] = 255;
                 }
@@ -208,12 +208,7 @@ pub fn paste_excel(
 }
 
 pub fn foreground() -> isize {
-    #[cfg(windows)]
-    unsafe {
-        return windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() as isize;
-    }
-    #[cfg(not(windows))]
-    0
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() as isize }
 }
 
 pub fn restore_focus(window: isize) {

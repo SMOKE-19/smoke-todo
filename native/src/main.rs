@@ -103,6 +103,7 @@ fn command(store: &Store, op: &str, mut args: Value) -> Result<Value> {
 impl Console {
     fn new(store: Store, window: &mut Window, cx: &mut Cx) -> Self {
         let settings = store.settings().unwrap_or_default();
+        let terminal = terminal::Dock::new(&store);
         let mut view = Self {
             focus: cx.focus_handle(),
             ui: Default::default(),
@@ -144,7 +145,7 @@ impl Console {
             suggestions: Value::Null,
             duplicates: Value::Null,
             oc: oc::Search::new(&settings),
-            terminal: Default::default(),
+            terminal,
             keys: shortcuts::Bindings::new(settings.shortcuts),
             detected_oc: None,
             #[cfg(windows)]
@@ -403,6 +404,7 @@ impl Console {
                             && let Ok(settings) = s.store.settings()
                         {
                             s.oc.sync(&settings);
+                            s.check_terminals(w, c);
                             if result["oc_saved"] == true {
                                 s.oc.editor = None;
                                 if !s.terminal.focused(w, c) {
@@ -806,6 +808,10 @@ impl Render for Console {
                     return;
                 }
                 if s.terminal.focused(w, c) {
+                    if s.terminal_shortcut(&e.keystroke, w, c) {
+                        c.stop_propagation();
+                        w.prevent_default();
+                    }
                     return;
                 }
                 if s.saving {
@@ -904,6 +910,7 @@ fn main() -> Result<()> {
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx| {
             gpui_kit::init(cx);
+            terminal::load_fonts(cx);
             let light =
                 std::fs::read_to_string(store.root().join("theme")).is_ok_and(|s| s == "light");
             forest::theme(

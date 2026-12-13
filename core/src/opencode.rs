@@ -571,6 +571,25 @@ pub fn executable(root: &Path, settings: &Settings) -> Result<Cli> {
     resolve(settings, &scratch, &AtomicBool::new(false))
 }
 
+/// A WSL terminal needs a working distribution, but neither zsh nor OpenCode.
+#[cfg(windows)]
+pub fn check_wsl_shell(root: &Path, distribution: &str) -> Result<()> {
+    let scratch = staging(root)?;
+    let mut probe = wsl(distribution);
+    probe
+        .arg("--cd")
+        .arg(root)
+        .args(["--exec", "/bin/sh", "-c", "printf smoke-todo"]);
+    let output = execute(
+        &mut probe,
+        &scratch.0,
+        &AtomicBool::new(false),
+        Duration::from_secs(12),
+    )?;
+    ensure!(output.trim() == "smoke-todo", "WSL 배포판을 확인하세요.");
+    Ok(())
+}
+
 fn resolve(settings: &Settings, scratch: &Scratch, cancelled: &AtomicBool) -> Result<Cli> {
     let configuration = &settings.opencode;
     let custom = &configuration.executable;
@@ -669,7 +688,7 @@ fn resolve(settings: &Settings, scratch: &Scratch, cancelled: &AtomicBool) -> Re
 }
 
 impl Cli {
-    fn runtime(&self) -> &'static str {
+    pub fn runtime(&self) -> &'static str {
         if cfg!(unix) {
             "Unix"
         } else if self.wsl {

@@ -190,6 +190,10 @@ impl Console {
                 }))
                 .child(self.button("단축키 저장",cx,|s,w,c|s.save_shortcuts(w,c)).primary()))
             .child(muted("키 버튼을 누르고 새 조합을 입력하세요. Ctrl 또는 Alt + 영문·숫자, Shift 조합, F1~F24, PrtSc 지원 · Esc 취소",cx));
+        #[cfg(windows)]
+        {
+            pane = pane.children(self.shortcut_warning(false, cx));
+        }
         for (scope, actions) in [
             ("Windows 전역 · 다른 앱 사용 중에도 실행", GLOBAL.as_slice()),
             ("Smoke Todo 안에서만 실행", LOCAL.as_slice()),
