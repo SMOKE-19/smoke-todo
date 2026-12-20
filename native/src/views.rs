@@ -449,12 +449,16 @@ impl Console {
             .child(section("검증 요약"))
             .child(muted(
                 format!(
-                    "채택 명세 v{}   ·   미완료 필수 하위 업무 {}건   ·   조건별 최근 유효 판정",
+                    "채택 명세 v{}   ·   미완료 필수 하위 업무 {}건   ·   조건별 현재 상태",
                     data["number"], data["pending_children"]
                 ),
                 cx,
             ))
             .child(self.verdicts(data, false, cx))
+            .child(muted(
+                "새 실행을 요청하면 이전 판정은 이력으로만 남습니다. 현재 판정은 고정 증거가 일치하는 최신 실행의 결과입니다.",
+                cx,
+            ))
             .child(section("검증 조건"));
         if rows(&data["checks"]).next().is_none() {
             pane = pane.child(muted("채택 명세에 검증 조건이 없습니다.", cx));
@@ -462,7 +466,8 @@ impl Console {
         for check in rows(&data["checks"]) {
             let run = &check["run"];
             let cid = text(check, "check_id");
-            let result = detail::outcome(run);
+            let current = text(check, "current");
+            let last = &check["last_verdict"];
             let evidence = rows(&check["inputs"])
                 .filter_map(Value::as_str)
                 .collect::<Vec<_>>()
@@ -475,8 +480,10 @@ impl Console {
                         .child(text(check, "description").to_owned())
                         .child(muted(cid, cx)),
                 )
-                .child(muted(result.clone(), cx).text_color(detail::verdict_color(&result, cx)))
-                .child(muted(local_time(text(run, "time")), cx));
+                .child(
+                    muted(format!("현재 · {}", detail::current_label(current)), cx)
+                        .text_color(detail::verdict_color(current, cx)),
+                );
             if matches!(text(run, "state"), "running" | "queued") {
                 bar = bar.child(self.operation(
                     "실행 취소",
@@ -494,8 +501,6 @@ impl Console {
                     )
                     .icon(IconName::Play),
                 );
-            } else {
-                bar = bar.child(muted("검증기 미연결", cx));
             }
             if let Some(rid) = run["id"].as_str() {
                 bar = bar.child(
@@ -510,17 +515,43 @@ impl Console {
                     .ghost(),
                 );
             }
-            pane = pane.child(panel(cx).child(bar).child(muted(
+            let verdict = if let Some(value) = last["verdict"].as_str() {
+                let label = if check["verdict"].is_null() {
+                    "마지막 판정 (과거)"
+                } else {
+                    "마지막 판정"
+                };
                 format!(
-                    "입력 증거   ·   {}",
-                    if evidence.is_empty() {
-                        "미지정"
-                    } else {
-                        &evidence
-                    }
-                ),
-                cx,
-            )));
+                    "{label} · {value}   {}",
+                    detail::verification_time(text(last, "time"))
+                )
+            } else {
+                "마지막 판정 · 없음".into()
+            };
+            pane = pane.child(
+                panel(cx)
+                    .child(bar)
+                    .child(muted(
+                        format!(
+                            "최신 실행 · {}   {}",
+                            detail::run_state(run),
+                            detail::verification_time(text(run, "time")),
+                        ),
+                        cx,
+                    ))
+                    .child(muted(verdict, cx))
+                    .child(muted(
+                        format!(
+                            "입력 증거 · {}",
+                            if evidence.is_empty() {
+                                "미지정"
+                            } else {
+                                &evidence
+                            }
+                        ),
+                        cx,
+                    )),
+            );
         }
         pane = pane.child(section("명세 버전")).child(self.edit(
             "새 명세 버전 저장",
@@ -581,14 +612,18 @@ impl Console {
             pane = pane.child(self.link(
                 format!(
                     "{} · {} · {} · {}",
-                    if run["current"] == true {
-                        "현재"
+                    if run["adopted_spec"] == true {
+                        "채택 명세 이력"
                     } else {
-                        "과거 명세"
+                        "과거 명세 이력"
                     },
-                    local_time(text(run, "created_at")),
+                    detail::verification_time(text(run, "time")),
                     text(run, "check_id"),
-                    detail::outcome(run)
+                    if run["state"] == "finished" {
+                        text(run, "verdict")
+                    } else {
+                        detail::run_state(run)
+                    }
                 ),
                 Page::Run {
                     task: id.into(),

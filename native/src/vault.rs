@@ -91,6 +91,7 @@ impl Startup {
         }
         if local.join("data/database/work.sqlite").is_file()
             || local.join("data.restore-pending").is_dir()
+            || local.join("data.restore-previous").is_dir()
         {
             state.previous = Some(local);
         }
@@ -98,21 +99,9 @@ impl Startup {
     }
 }
 
-fn lock(data: &Path) -> Result<fs::File> {
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(data.with_extension("desktop.lock"))?;
-    file.try_lock()
-        .context("워크스페이스가 다른 창에서 사용 중입니다.")?;
-    Ok(file)
-}
-
 struct Opened {
     store: Store,
     events: async_channel::Receiver<()>,
-    lock: fs::File,
 }
 
 #[derive(Clone, Copy)]
@@ -128,19 +117,23 @@ fn open(
     previous: Option<&Path>,
     mode: Mode,
 ) -> Result<Opened> {
-    let data = if local.is_some() {
-        ensure!(path.is_absolute(), "워크스페이스의 전체 경로를 입력하세요.");
+    let (data, existing) = if local.is_some() {
+        ensure!(
+            path.is_absolute()
+                && !path
+                    .components()
+                    .any(|p| matches!(p, std::path::Component::ParentDir)),
+            "워크스페이스의 전체 경로를 입력하세요."
+        );
         let data = path.join("data");
-        let pending = path.join("data.restore-pending").try_exists()?;
-        if data.try_exists()? || pending {
+        let existing = data.try_exists()?
+            || path.join("data.restore-pending").try_exists()?
+            || path.join("data.restore-previous").try_exists()?;
+        if existing {
             ensure!(
                 !matches!(mode, Mode::Copy),
                 "데이터가 있는 폴더에는 복사할 수 없습니다. 빈 폴더를 선택하세요."
             );
-            if !pending {
-                Store::check_data_directory(&data)
-                    .context("유효한 Smoke Todo 데이터 폴더가 아닙니다.")?;
-            }
         } else {
             ensure!(
                 !matches!(mode, Mode::Resume) && previous != Some(path.as_path()),
@@ -161,18 +154,26 @@ fn open(
             }
             fs::create_dir_all(&path)?;
             for entry in fs::read_dir(&path)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                // Retry an interrupted import without consuming or deleting its private staging tree.
+                let interrupted = matches!(mode, Mode::Copy)
+                    && entry.file_type()?.is_dir()
+                    && name
+                        .to_str()
+                        .and_then(|s| s.strip_prefix(".import-"))
+                        .is_some_and(|s| uuid::Uuid::parse_str(s).is_ok());
                 ensure!(
-                    entry?.file_name() == "data.desktop.lock",
+                    name == "data.desktop.lock" || interrupted,
                     "빈 폴더 또는 기존 Smoke Todo 워크스페이스를 선택하세요."
                 );
             }
         }
-        data
+        (data, existing)
     } else {
-        fs::create_dir_all(&path)?;
-        path.clone()
+        // In particular, don't fabricate an empty root between the two restore renames.
+        (path.clone(), false)
     };
-    let guard = lock(&data)?;
     if matches!(mode, Mode::Copy) {
         let source = previous
             .context("이전 워크스페이스가 없습니다.")?
@@ -181,14 +182,17 @@ fn open(
             !path.canonicalize()?.starts_with(source.canonicalize()?),
             "기존 데이터 폴더 밖을 선택하세요."
         );
-        let _source_guard = lock(&source)?;
-        Store::check_data_directory(&source)?;
         Store::copy_closed_data(&source, &data)?;
     }
     let (updates, events) = async_channel::bounded(1);
-    let store = Store::open_with_job_observer(data, move |_, _| {
+    let observer = move |_, _| {
         let _ = updates.try_send(());
-    })?;
+    };
+    let store = if existing || matches!(mode, Mode::Copy) {
+        Store::resume_with_job_observer(data, observer)?
+    } else {
+        Store::open_with_job_observer(data, observer)?
+    };
     if let Some(local) = local
         && !matches!(mode, Mode::Resume)
     {
@@ -199,11 +203,7 @@ fn open(
         .save(local)
         .context("워크스페이스 경로를 저장하지 못했습니다.")?;
     }
-    Ok(Opened {
-        store,
-        events,
-        lock: guard,
-    })
+    Ok(Opened { store, events })
 }
 
 type Start = Box<
@@ -220,7 +220,7 @@ pub struct Launcher {
     path: Entity<InputState>,
     busy: bool,
     start: Option<Start>,
-    running: Option<(Entity<Console>, fs::File)>,
+    running: Option<Entity<Console>>,
 }
 
 impl Launcher {
@@ -282,7 +282,7 @@ impl Launcher {
                     Ok(opened) => {
                         let start = s.start.take().unwrap();
                         match start(opened.store, opened.events, w, c) {
-                            Ok(console) => s.running = Some((console, opened.lock)),
+                            Ok(console) => s.running = Some(console),
                             Err(error) => s.startup.error = format!("{error:#}"),
                         }
                     }
@@ -326,7 +326,7 @@ impl Launcher {
 
 impl Render for Launcher {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some((console, _)) = &self.running {
+        if let Some(console) = &self.running {
             return console.clone().into_any_element();
         }
         let mut card = panel(cx)
@@ -480,7 +480,12 @@ mod tests {
         assert!(import().is_err());
         assert!(!target.join("data").exists() && !local.join(PREFERENCE).exists());
         fs::write(&asset, &png)?;
+        let orphan = target.join(format!(".import-{}", key()));
+        fs::create_dir(&orphan)?;
+        fs::write(orphan.join("partial"), "interrupted")?;
+        assert!(open(target.clone(), Some(&local), Some(&local), Mode::Select).is_err());
         let session = import()?;
+        assert_eq!(fs::read_to_string(orphan.join("partial"))?, "interrupted");
         assert_eq!(session.store.asset(text(&resource, "id"), false)?, png);
         assert_eq!(session.store.note("첫 폴더/기록.md")?, "본문");
         assert_eq!(fs::read(&asset)?, png);

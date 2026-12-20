@@ -5,9 +5,9 @@ use crate::{
 };
 use anyhow::Context;
 use rusqlite::OpenFlags;
-use std::{fs, path::Component};
+use std::{collections::HashSet, fs, path::Component};
 
-const DATABASE: &str = "database/work.sqlite";
+pub(super) const DATABASE: &str = "database/work.sqlite";
 const MANIFEST_LIMIT: u64 = 32 * 1024 * 1024;
 const MANAGED_FILES: [&str; 3] = ["workspaces", "Notes", "note-history"];
 
@@ -17,15 +17,116 @@ fn sync_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn open_snapshot(root: &Path) -> Result<Connection> {
-    let db = Connection::open_with_flags(root.join(DATABASE), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+fn sync_directory(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    fs::File::open(if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
+    })?
+    .sync_all()?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn publish(staging: &Path, destination: &Path) -> Result<()> {
+    #[cfg(unix)]
+    for entry in walkdir::WalkDir::new(staging).contents_first(true) {
+        let entry = entry?;
+        if entry.file_type().is_dir() {
+            sync_directory(entry.path())?;
+        }
+    }
+    ensure!(!destination.try_exists()?, "대상에 이미 데이터가 있습니다.");
+    fs::rename(staging, destination)?;
+    sync_directory(destination.parent().context("Missing parent directory")?)
+}
+
+fn present(path: &Path) -> Result<bool> {
+    match path.symlink_metadata() {
+        Ok(metadata) => {
+            ensure!(
+                !notes::is_link(&metadata),
+                "링크된 위치는 사용할 수 없습니다: {}",
+                path.display()
+            );
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub(super) fn create_directory(root: &Path, relative: &str) -> Result<()> {
+    let mut path = root.to_path_buf();
+    for part in relative.split('/') {
+        path.push(part);
+        if present(&path)? {
+            ensure!(path.is_dir(), "폴더가 아닙니다: {}", path.display());
+        } else {
+            fs::create_dir(&path)?;
+        }
+    }
+    Ok(())
+}
+
+fn lock_path(root: &Path) -> Result<PathBuf> {
+    let name = root
+        .file_name()
+        .context("데이터 폴더를 지정하세요.")?
+        .to_string_lossy();
     ensure!(
-        matches!(
-            db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-            1..=4
-        ),
-        "지원하지 않는 백업 DB 버전입니다"
+        !name.ends_with(".restore-pending")
+            && !name.ends_with(".restore-previous")
+            && !name.starts_with("smoke-todo-backup-")
+            && !name.starts_with(".import-")
+            && !name.starts_with(".restore-"),
+        "백업 또는 복구용 폴더를 직접 열 수 없습니다."
     );
+    Ok(root.with_extension("desktop.lock"))
+}
+
+pub(super) fn lock(root: &Path) -> Result<fs::File> {
+    let path = lock_path(root)?;
+    present(&path)?;
+    let file = fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    file.try_lock()
+        .context("워크스페이스가 다른 창에서 사용 중입니다.")?;
+    Ok(file)
+}
+
+fn check_schema(db: &Connection) -> Result<i64> {
+    let version = db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
+    ensure!(
+        (1..=4).contains(&version),
+        "지원하지 않는 백업 DB 버전입니다."
+    );
+    for query in &[
+        "SELECT tasks.body,resources.source_key,events.seq,settings.body,jobs.state,relations.kind,
+         context_links.task_id FROM tasks,resources,events,settings,jobs,relations,context_links LIMIT 0",
+        "SELECT task_contracts.spec_id,spec_revisions.digest,verification_runs.state,
+         verifier_plugins.directory,evidence.path,workspace_checkpoints.body
+         FROM task_contracts,spec_revisions,verification_runs,verifier_plugins,evidence,workspace_checkpoints LIMIT 0",
+        "SELECT excel_assets.current_version,excel_versions.files,excel_evidence.version_id
+         FROM excel_assets,excel_versions,excel_evidence LIMIT 0",
+        "SELECT path,resource_id FROM note_attachments LIMIT 0",
+    ][..version as usize] {
+        db.prepare(query).context("Smoke Todo 업무 데이터가 아닙니다.")?;
+    }
+    Ok(version)
+}
+
+fn open_snapshot(root: &Path) -> Result<Connection> {
+    let db = Connection::open_with_flags(
+        checked_file(root, DATABASE)?,
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    check_schema(&db)?;
     ensure!(
         db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))? == "ok",
         "백업 DB 무결성 검사에 실패했습니다"
@@ -52,12 +153,7 @@ fn asset_path(resource: &Resource) -> Result<&str> {
 }
 
 fn checked_file(root: &Path, relative: &str) -> Result<PathBuf> {
-    let path = root.join(relative);
-    ensure!(
-        path.canonicalize()?.starts_with(root.canonicalize()?) && path.is_file(),
-        "백업 파일이 폴더 밖을 참조합니다"
-    );
-    Ok(path)
+    crate::verifier::relative_file(root, relative)
 }
 
 fn check_assets(db: &Connection, root: &Path, destination: Option<&Path>) -> Result<()> {
@@ -145,7 +241,11 @@ fn check_contract_assets(db: &Connection, root: &Path, destination: Option<&Path
         let directory: String = row.get(0)?;
         let digest: String = row.get(1)?;
         ensure!(
-            directory.starts_with("assets/verifiers/"),
+            directory.starts_with("assets/verifiers/")
+                && !directory.contains('\\')
+                && Path::new(&directory)
+                    .components()
+                    .all(|c| matches!(c, Component::Normal(_))),
             "Invalid plugin path"
         );
         let source = root.join(&directory);
@@ -233,13 +333,15 @@ fn copy_workspaces(root: &Path, destination: &Path) -> Result<Value> {
 }
 
 fn check_workspaces(root: &Path, manifest: &Value, destination: Option<&Path>) -> Result<()> {
+    let mut listed = HashSet::new();
     if let Some(files) = manifest["workspace_files"].as_array() {
         for item in files {
             let relative = item["path"].as_str().context("Missing workspace path")?;
             ensure!(
-                relative
-                    .split_once('/')
-                    .is_some_and(|(dir, _)| MANAGED_FILES.contains(&dir)),
+                listed.insert(relative)
+                    && relative
+                        .split_once('/')
+                        .is_some_and(|(dir, _)| MANAGED_FILES.contains(&dir)),
                 "Invalid workspace backup path"
             );
             let source = crate::verifier::relative_file(root, relative)?;
@@ -255,12 +357,42 @@ fn check_workspaces(root: &Path, manifest: &Value, destination: Option<&Path>) -
             }
         }
     }
+    // An accidentally truncated list must not turn an existing notebook into an empty one.
+    for name in MANAGED_FILES {
+        let path = root.join(name);
+        if !present(&path)? {
+            continue;
+        }
+        for entry in walkdir::WalkDir::new(path).follow_root_links(false) {
+            let entry = entry?;
+            let metadata = entry.path().symlink_metadata()?;
+            ensure!(!notes::is_link(&metadata), "백업에 링크가 있습니다.");
+            if metadata.is_dir() {
+                continue;
+            }
+            let relative = entry
+                .path()
+                .strip_prefix(root)?
+                .to_str()
+                .context("Invalid backup path")?;
+            #[cfg(windows)]
+            let portable = relative.replace('\\', "/");
+            #[cfg(windows)]
+            let relative = portable.as_str();
+            ensure!(
+                listed.remove(relative),
+                "백업 목록에 빠진 파일이 있습니다: {relative}"
+            );
+        }
+    }
+    ensure!(listed.is_empty(), "백업 파일 목록이 일치하지 않습니다.");
     Ok(())
 }
 
-fn validate(root: &Path) -> Result<Value> {
+fn read_manifest(root: &Path) -> Result<Value> {
+    ensure!(present(root)?, "백업 폴더를 찾지 못했습니다.");
     let manifest: Value = serde_json::from_slice(&assets::read_bounded(
-        &root.join("backup.json"),
+        &checked_file(root, "backup.json")?,
         MANIFEST_LIMIT,
     )?)?;
     ensure!(manifest["format"] == 1, "지원하지 않는 백업 형식입니다");
@@ -269,68 +401,160 @@ fn validate(root: &Path) -> Result<Value> {
         manifest["database_sha256"].as_str() == Some(png_hash(&database)?.as_str()),
         "백업 DB 체크섬이 일치하지 않습니다"
     );
-    let db = open_snapshot(root)?;
-    check_assets(&db, root, None)?;
-    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? >= 4 {
-        ensure!(
-            manifest["workspace_files"].is_array(),
-            "백업 문서 목록이 없습니다."
-        );
+    present(&root.join("database/work.sqlite-shm"))?;
+    for name in ["database/work.sqlite-wal", "database/work.sqlite-journal"] {
+        if present(&root.join(name))? {
+            ensure!(
+                checked_file(root, name)?.metadata()?.len() == 0,
+                "백업 DB에 별도 변경 기록이 있습니다."
+            );
+        }
     }
-    check_workspaces(root, &manifest, None)?;
     Ok(manifest)
 }
 
-fn pending_path(root: &Path) -> Result<PathBuf> {
-    let name = root
+fn validate(root: &Path) -> Result<()> {
+    let manifest = read_manifest(root)?;
+    let db = open_snapshot(root)?;
+    check_assets(&db, root, None)?;
+    ensure!(
+        manifest["workspace_files"].is_array(),
+        "백업 문서 목록이 없습니다."
+    );
+    check_workspaces(root, &manifest, None)
+}
+
+fn sibling(root: &Path, suffix: &str) -> Result<PathBuf> {
+    let mut name = root
         .file_name()
         .context("Missing data directory name")?
-        .to_string_lossy();
-    Ok(root.with_file_name(format!("{name}.restore-pending")))
+        .to_os_string();
+    name.push(suffix);
+    Ok(root.with_file_name(name))
+}
+
+// Copy the closed main DB and its crash journal under the same lock used by 0.2.5.
+// Opening the original even READ_ONLY can create or update -wal and -shm files.
+fn copy_closed_database(source: &Path, staging: &Path) -> Result<()> {
+    for name in [
+        DATABASE,
+        "database/work.sqlite-wal",
+        "database/work.sqlite-journal",
+    ] {
+        if name == DATABASE || present(&source.join(name))? {
+            let from = checked_file(source, name)?;
+            let to = staging.join(name);
+            fs::copy(&from, &to)?;
+            ensure!(
+                png_hash(&from)? == png_hash(&to)?,
+                "복사 도중 DB가 변경되었습니다."
+            );
+        }
+    }
+    let db =
+        Connection::open_with_flags(staging.join(DATABASE), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let wal = staging.join("database/work.sqlite-wal");
+    let recover_wal = wal.try_exists()? && wal.metadata()?.len() > 0;
+    check_schema(&db)?;
+    if recover_wal {
+        // SQLite can otherwise silently ignore a damaged WAL header and return
+        // an older (sometimes empty) yet internally consistent main database.
+        let (busy, frames, written): (i64, i64, i64) =
+            db.query_row("PRAGMA wal_checkpoint(FULL)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
+        ensure!(
+            busy == 0 && frames > 0 && written == frames,
+            "DB 변경 기록을 복구할 수 없습니다. 원래 앱에서 확인한 뒤 다시 복사하세요."
+        );
+    }
+    db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA foreign_keys=ON;")?;
+    // Resolve offline moves against the original file identities, writing only to the copy.
+    notes::refresh_documents(&db, source)?;
+    db.close().map_err(|(_, e)| e)?;
+    Ok(())
+}
+
+fn migrate_copy(staging: &Path) -> Result<()> {
+    let db =
+        Connection::open_with_flags(staging.join(DATABASE), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
+    notes::rebind_documents(&db, staging)?;
+    Store::migrate(&db, staging, false)?;
+    db.close().map_err(|(_, e)| e)?;
+    sync_file(&staging.join(DATABASE))
 }
 
 impl Store {
     /// Check the selected database without creating or migrating an unrelated SQLite file.
     pub fn check_data_directory(root: &Path) -> Result<()> {
+        ensure!(present(root)?, "워크스페이스가 없습니다.");
+        for name in [
+            "database/work.sqlite-wal",
+            "database/work.sqlite-shm",
+            "database/work.sqlite-journal",
+        ] {
+            present(&root.join(name))?;
+        }
         let db = Connection::open_with_flags(
             checked_file(root, DATABASE)?,
             OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
-        ensure!(
-            (1..=4).contains(&db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?)
-                && db
-                    .prepare(
-                        "SELECT tasks.body, resources.source_key FROM tasks, resources LIMIT 0"
-                    )
-                    .is_ok(),
-            "Smoke Todo 업무 데이터가 아닙니다."
-        );
+        check_schema(&db)?;
         Ok(())
     }
 
-    /// Import a closed installation without starting its background workers. The desktop
-    /// holds both directory locks until the verified copy has been published.
+    /// Import and migrate only the staged copy, without starting background workers.
     pub fn copy_closed_data(source: &Path, destination: &Path) -> Result<()> {
         ensure!(
-            !pending_path(source)?.try_exists()?,
-            "기존 위치에서 예약된 복원을 먼저 완료하세요."
+            present(source)? && source.is_dir(),
+            "원본 데이터 폴더가 없습니다."
         );
-        ensure!(!destination.try_exists()?, "대상에 이미 데이터가 있습니다.");
+        let absolute = std::path::absolute(destination)?;
+        let parent = absolute.parent().context("대상 폴더를 지정하세요.")?;
+        ensure!(
+            !parent.canonicalize()?.starts_with(source.canonicalize()?),
+            "기존 데이터 폴더 밖을 선택하세요."
+        );
+        // A detached copy may not have a desktop lock at all. Do not create one in
+        // its original folder: both desktop versions create it before their first write.
+        let source_lock = lock_path(source)?;
+        let guard = present(&source_lock)?.then(|| lock(source)).transpose()?;
+        let target_lock = lock(destination)?;
+        for root in [source, destination] {
+            ensure!(
+                !present(&sibling(root, ".restore-pending")?)?
+                    && !present(&sibling(root, ".restore-previous")?)?,
+                "예약된 복원을 먼저 완료하세요."
+            );
+        }
+        ensure!(!present(destination)?, "대상에 이미 데이터가 있습니다.");
+        // A crash leaves no published root. An ordinary open must not materialize a
+        // new, empty store here; only another explicit import may finish this move.
+        if target_lock.metadata()?.len() == 0 {
+            target_lock.set_len(1)?;
+            target_lock.sync_all()?;
+        }
         let staging = destination.with_file_name(format!(".import-{}", id()));
         fs::create_dir(&staging)?;
         let result = (|| {
             fs::create_dir(staging.join("database"))?;
-            let db = open_snapshot(source)?;
-            db.backup(rusqlite::MAIN_DB, staging.join(DATABASE), None)?;
+            copy_closed_database(source, &staging)?;
             finish_snapshot(source, &staging)?;
+            migrate_copy(&staging)?;
+            open_snapshot(&staging)?;
             fs::remove_file(staging.join("backup.json"))?;
             for name in ["theme", "terminal-font"] {
-                if source.join(name).try_exists()? {
+                if present(&source.join(name))? {
                     fs::copy(checked_file(source, name)?, staging.join(name))?;
+                    sync_file(&staging.join(name))?;
                 }
             }
-            fs::rename(&staging, destination)?;
-            Ok(())
+            ensure!(
+                guard.is_some() || !present(&source_lock)?,
+                "복사 중 원본이 열렸습니다."
+            );
+            publish(&staging, destination)
         })();
         if result.is_err() {
             let _ = fs::remove_dir_all(staging);
@@ -352,13 +576,14 @@ impl Store {
         let result = (|| {
             fs::create_dir(staging.join("database"))?;
             let db = self.db()?;
+            notes::refresh_documents(&db, &self.root)?;
             // Preserve rowids used to join the content tables to their FTS indexes.
             db.backup(rusqlite::MAIN_DB, staging.join(DATABASE), None)?;
             drop(db);
             // Originals are immutable: copy only references from the snapshot, without
             // keeping the live database locked during potentially long file copies.
             finish_snapshot(&self.root, &staging)?;
-            fs::rename(&staging, &destination)?;
+            publish(&staging, &destination)?;
             Ok(destination)
         })();
         if result.is_err() {
@@ -369,25 +594,42 @@ impl Store {
 
     /// Stage a verified copy. The live database is only replaced before opening it on restart.
     pub fn prepare_restore(&self, backup: &Path) -> Result<()> {
-        let manifest = validate(backup)?;
-        let pending = pending_path(&self.root)?;
+        let _guard = self
+            .workspace_io
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Workspace lock unavailable"))?;
+        let pending = sibling(&self.root, ".restore-pending")?;
         ensure!(
-            !pending.exists(),
+            !present(&pending)?,
             "이미 복원이 예약되어 있습니다. 앱을 다시 시작하세요"
         );
         let staging = self.root.with_file_name(format!(".restore-{}", id()));
         fs::create_dir(&staging)?;
         let result = (|| {
             fs::create_dir(staging.join("database"))?;
-            fs::copy(backup.join(DATABASE), staging.join(DATABASE))?;
-            fs::copy(backup.join("backup.json"), staging.join("backup.json"))?;
-            check_assets(&open_snapshot(&staging)?, backup, Some(&staging))?;
+            let mut manifest = read_manifest(backup)?;
+            fs::copy(checked_file(backup, DATABASE)?, staging.join(DATABASE))?;
+            ensure!(
+                manifest["database_sha256"] == png_hash(&staging.join(DATABASE))?,
+                "복사 도중 DB가 변경되었습니다."
+            );
+            let db = open_snapshot(&staging)?;
+            if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? == 1
+                && manifest.get("workspace_files").is_none()
+            {
+                manifest["workspace_files"] = json!([]);
+            }
+            ensure!(
+                manifest["workspace_files"].is_array(),
+                "백업 문서 목록이 없습니다."
+            );
+            check_assets(&db, backup, Some(&staging))?;
+            drop(db);
             check_workspaces(backup, &manifest, Some(&staging))?;
-            validate(&staging)?;
-            sync_file(&staging.join(DATABASE))?;
-            sync_file(&staging.join("backup.json"))?;
-            fs::rename(&staging, pending)?;
-            Ok(())
+            migrate_copy(&staging)?;
+            manifest["database_sha256"] = json!(png_hash(&staging.join(DATABASE))?);
+            write_manifest(&staging, &manifest)?;
+            publish(&staging, &pending)
         })();
         if result.is_err() {
             let _ = fs::remove_dir_all(staging);
@@ -404,31 +646,91 @@ fn finish_snapshot(source: &Path, staging: &Path) -> Result<()> {
         "database_sha256":png_hash(&staging.join(DATABASE))?,
         "workspace_files":workspace_files,
     });
+    sync_file(&staging.join(DATABASE))?;
+    write_manifest(staging, &manifest)
+}
+
+fn write_manifest(staging: &Path, manifest: &Value) -> Result<()> {
     fs::write(
         staging.join("backup.json"),
         serde_json::to_vec_pretty(&manifest)?,
     )?;
     sync_file(&staging.join("backup.json"))?;
-    sync_file(&staging.join(DATABASE))?;
-    validate(staging).map(|_| ())
+    validate(staging)
 }
 
-pub(crate) fn apply_pending(root: &Path) -> Result<()> {
-    let pending = pending_path(root)?;
-    if !pending.exists() {
-        return Ok(());
+fn rollback(root: &Path, previous: &Path) -> Result<()> {
+    if present(root)? {
+        fs::rename(root, sibling(root, &format!(".restore-failed-{}", id()))?)?;
     }
-    validate(&pending)?;
-    let previous = root.with_file_name(format!("data-before-restore-{}", id()));
-    let had_root = root.exists();
-    if had_root {
-        fs::rename(root, &previous)?;
-    }
-    if let Err(error) = fs::rename(&pending, root) {
-        if had_root {
+    fs::rename(previous, root)?;
+    sync_directory(root.parent().context("Missing parent directory")?)
+}
+
+// The deterministic previous directory is the swap journal. Do not archive it until
+// SQLite, schema migration and workspace recovery have all succeeded on the new root.
+pub(super) fn open_workspace(root: &Path, allow_create: bool) -> Result<Connection> {
+    let pending = sibling(root, ".restore-pending")?;
+    let previous = sibling(root, ".restore-previous")?;
+    let parent = root.parent().context("Missing parent directory")?;
+    if present(&previous)? {
+        Store::check_data_directory(&previous).context("직전 복구 폴더가 올바르지 않습니다.")?;
+        if !present(root)? {
             fs::rename(&previous, root)?;
+            sync_directory(parent)?;
+        } else {
+            ensure!(!present(&pending)?, "복구 중인 데이터가 충돌합니다.");
+            if let Err(err) = validate(root) {
+                rollback(root, &previous)?;
+                return Err(err.context("복원이 중단되어 직전 데이터로 되돌렸습니다. 다시 여세요."));
+            }
         }
-        return Err(error.into());
     }
-    Ok(())
+    if present(&pending)? {
+        validate(&pending).with_context(|| format!(
+            "복원 데이터가 손상되었습니다. 기존 데이터를 열려면 {} 폴더를 다른 곳으로 옮기세요.",
+            pending.display()
+        ))?;
+        let had_root = present(root)?;
+        if had_root {
+            Store::check_data_directory(root)?;
+            fs::rename(root, &previous)?;
+            sync_directory(parent)?;
+        }
+        if let Err(error) = fs::rename(&pending, root) {
+            if had_root {
+                fs::rename(&previous, root)?;
+                sync_directory(parent)?;
+            }
+            return Err(error.into());
+        }
+        sync_directory(parent)?;
+    }
+    let restoring = present(&previous)?;
+    let result = (|| {
+        let new = !present(root)? || fs::read_dir(root)?.next().is_none();
+        if new {
+            ensure!(
+                allow_create && !restoring,
+                "이전 워크스페이스를 찾을 수 없습니다."
+            );
+            fs::create_dir_all(root)?;
+        } else {
+            Store::check_data_directory(root)?;
+        }
+        let db = Store::open_database(root, new)?;
+        if restoring {
+            fs::remove_file(root.join("backup.json"))?;
+            fs::rename(
+                &previous,
+                sibling(root, &format!("-before-restore-{}", id()))?,
+            )?;
+        }
+        Ok(db)
+    })();
+    if restoring && result.is_err() {
+        rollback(root, &previous)
+            .context("직전 데이터 복원에 실패했습니다. 복구 폴더를 보존하세요.")?;
+    }
+    result
 }

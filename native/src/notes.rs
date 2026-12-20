@@ -17,6 +17,7 @@ enum Mode {
 }
 
 struct Draft {
+    document_id: String,
     base: SharedString,
     body: SharedString,
 }
@@ -295,6 +296,7 @@ impl Console {
     pub(super) fn note_loaded(&mut self, w: &mut Window, cx: &mut Cx) {
         let Page::Note(path) = &self.page else { return };
         let disk = text(&self.data.data, "text");
+        let document_id = text(&self.data.data, "document_id");
         let notes = &mut self.notes;
         let changed = &notes.active != path;
         if changed {
@@ -314,12 +316,16 @@ impl Console {
         let draft = notes.drafts.entry(path.clone()).or_insert_with(|| {
             let base: SharedString = disk.into();
             Draft {
+                document_id: document_id.to_owned(),
                 body: base.clone(),
                 base,
             }
         });
         let previous = draft.body.clone();
         draft.refresh(disk);
+        if !draft.dirty() && draft.document_id != document_id {
+            draft.document_id = document_id.to_owned();
+        }
         if changed || previous != draft.body {
             notes.preview.take();
             notes
@@ -390,7 +396,8 @@ impl Console {
         };
         ensure!(!self.saving, "저장 중입니다.");
         ensure!(
-            draft.base.as_ref() == text(&self.data.data, "text"),
+            draft.base.as_ref() == text(&self.data.data, "text")
+                && draft.document_id == text(&self.data.data, "document_id"),
             "저장본이 변경됐습니다. 초안을 복사한 뒤 저장본을 확인하세요."
         );
         if !draft.dirty() {
@@ -403,11 +410,12 @@ impl Console {
             draft.base.clone(),
             draft.body.clone(),
         );
+        let revision = text(&self.data.data, "revision_id").to_owned();
         self.notes.submitted = Some(body.clone());
         self.submit(
             move |store| {
                 store
-                    .save_document(&path, Some(&base), &body)
+                    .save_document_revision(&path, &base, &revision, &body)
                     .map_err(|e| {
                         anyhow::anyhow!(
                             "저장 실패 · {e} · 초안은 유지됩니다. 다시 읽기로 저장본을 확인하세요."
@@ -909,6 +917,7 @@ mod tests {
     #[test]
     fn external_edit_and_save_completion_do_not_discard_newer_text() {
         let mut draft = Draft {
+            document_id: "original".into(),
             base: "저장본".into(),
             body: "초안".into(),
         };

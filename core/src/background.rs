@@ -17,17 +17,37 @@ use walkdir::WalkDir;
 
 const MAX_DOC: u64 = 512 * 1024;
 
+// Only foreground clones own this handle. A restart must not race the previous
+// worker closing its WAL connection or recovering a verifier it is still running.
+pub(crate) struct Worker {
+    stop: Arc<AtomicBool>,
+    wake: SyncSender<()>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = self.wake.try_send(());
+        if let Some(handle) = self.handle.take()
+            && handle.thread().id() != std::thread::current().id()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
 pub(crate) fn start(
     store: &Store,
     rx: Receiver<()>,
     observer: impl Fn(i64, i64) + Send + 'static,
-) -> Result<()> {
-    let weak = Arc::downgrade(&store.db);
-    let root = store.root.clone();
-    let rag = store.rag.clone();
-    let workspace_io = store.workspace_io.clone();
+) -> Result<Worker> {
+    let store = store.clone();
     let watcher_wake = store.wake.clone();
-    std::thread::Builder::new()
+    let wake = store.wake.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopping = stop.clone();
+    let handle = std::thread::Builder::new()
         .name("work-console-worker".into())
         .stack_size(1024 * 1024)
         .spawn(move || {
@@ -36,15 +56,7 @@ pub(crate) fn start(
             let mut watcher = None;
             let mut last_scan = Instant::now();
             let mut previous_status = None;
-            loop {
-                let Some(db) = weak.upgrade() else { break };
-                let store = Store {
-                    db,
-                    root: root.clone(),
-                    rag: rag.clone(),
-                    workspace_io: workspace_io.clone(),
-                    wake: watcher_wake.clone(),
-                };
+            while !stopping.load(Ordering::Acquire) {
                 if let Ok(settings) = store.settings() {
                     if watch_path != settings.vault
                         || (watcher.is_none() && last_scan.elapsed() >= Duration::from_secs(60))
@@ -86,14 +98,20 @@ pub(crate) fn start(
                     previous_status = Some(counts);
                     observer(counts.0, counts.1);
                 }
+                if stopping.load(Ordering::Acquire) {
+                    break;
+                }
                 if run_one(&store).unwrap_or(false) {
                     continue;
                 }
-                drop(store);
                 let _ = rx.recv_timeout(Duration::from_secs(15));
             }
         })?;
-    Ok(())
+    Ok(Worker {
+        stop,
+        wake,
+        handle: Some(handle),
+    })
 }
 
 fn job_counts(store: &Store) -> Result<(i64, i64)> {

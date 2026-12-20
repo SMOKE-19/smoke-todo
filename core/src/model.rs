@@ -177,6 +177,14 @@ impl Task {
     }
 }
 
+#[derive(Debug, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum DocumentMode {
+    #[default]
+    Latest,
+    Pinned,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct Request {
     pub key: String,
@@ -238,6 +246,9 @@ pub enum Command {
         path: String,
         task: Option<String>,
         resource: Option<String>,
+        #[serde(default)]
+        mode: DocumentMode,
+        expected_revision: Option<String>,
         #[serde(default)]
         remove: bool,
     },

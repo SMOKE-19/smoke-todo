@@ -39,15 +39,40 @@ impl Store {
         );
         let Request { key, command } = serde_json::from_value(request)?;
         checked_key(&key)?;
-        if let Command::LinkDocument {
+        let prepared = if let Command::LinkDocument {
             path,
-            remove: false,
-            ..
+            mode,
+            expected_revision,
+            task,
+            resource,
+            remove,
         } = &command
         {
-            notes::validate_path(path)?;
-            crate::verifier::relative_file(self.root(), &format!("Notes/{path}"))?;
-        }
+            let guard = self
+                .workspace_io
+                .lock()
+                .map_err(|_| anyhow::anyhow!("문서 잠금 오류"))?;
+            if let Some(result) = previous_result(&*self.db()?, &key, &fingerprint)? {
+                return Ok(result);
+            }
+            ensure!(
+                task.is_some() != resource.is_some(),
+                "연결할 업무나 자료 하나를 선택하세요."
+            );
+            if *mode == model::DocumentMode::Pinned {
+                ensure!(
+                    task.is_some() && !remove,
+                    "업무에만 문서 증거를 고정할 수 있습니다."
+                );
+                crate::task(&*self.db()?, task.as_deref().unwrap())?;
+            }
+            Some((
+                guard,
+                self.prepare_link(path, mode, expected_revision.as_deref())?,
+            ))
+        } else {
+            None
+        };
         let mut db = self.db()?;
         let tx = db.transaction()?;
         if let Some(result) = previous_result(&tx, &key, &fingerprint)? {
@@ -58,7 +83,12 @@ impl Store {
             correlation: &key,
             actor: "USER",
         };
-        let result = dispatch(&tx, &audit, command)?;
+        let result = dispatch(
+            &tx,
+            &audit,
+            command,
+            prepared.as_ref().map(|(_, id)| id.as_str()),
+        )?;
         remember(&tx, &key, &fingerprint, &result)?;
         tx.commit()?;
         drop(db);
@@ -67,7 +97,12 @@ impl Store {
     }
 }
 
-fn dispatch(db: &Connection, audit: &Audit<'_>, command: Command) -> Result<Value> {
+fn dispatch(
+    db: &Connection,
+    audit: &Audit<'_>,
+    command: Command,
+    document: Option<&str>,
+) -> Result<Value> {
     match command {
         Command::CreateJobTree { job, parent_id } => {
             let inherited = parent_id
@@ -208,79 +243,18 @@ fn dispatch(db: &Connection, audit: &Audit<'_>, command: Command) -> Result<Valu
             save_resource(db, audit, resource, task.as_deref())
         }
         Command::LinkDocument {
-            path,
             task,
             resource,
             remove,
-        } => {
-            notes::validate_path(&path)?;
-            match (task, resource) {
-                (Some(task), None) => {
-                    if remove {
-                        let rid: String = db.query_row(
-                            "SELECT id FROM resources WHERE source_type='NOTE' AND source_key=?1",
-                            [&path],
-                            |row| row.get(0),
-                        )?;
-                        link(db, audit, &task, &rid, false)
-                    } else {
-                        let resource = Resource {
-                            id: id(),
-                            resource_type: "DOCUMENT".into(),
-                            source_type: "NOTE".into(),
-                            title: path.rsplit('/').next().unwrap_or(&path).to_owned(),
-                            source_key: path,
-                            local_path: None,
-                            content_hash: None,
-                            created_at: now(),
-                            captured_at: None,
-                            description: String::new(),
-                            indexing_status: "LOCAL".into(),
-                        };
-                        save_resource(db, audit, resource, Some(&task))
-                    }
-                }
-                (None, Some(resource)) => {
-                    let count = if remove {
-                        db.execute(
-                            "DELETE FROM note_attachments WHERE path=?1 AND resource_id=?2",
-                            params![path, resource],
-                        )?
-                    } else {
-                        let valid: bool = db.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM resources WHERE id=?1 AND source_type IN ('CAPTURE','EXCEL'))",
-                            [&resource], |row| row.get(0))?;
-                        ensure!(valid, "캡처 또는 Excel 자료를 선택하세요.");
-                        db.execute(
-                            "INSERT OR IGNORE INTO note_attachments VALUES(?1,?2)",
-                            params![path, resource],
-                        )?
-                    };
-                    let value = json!({"path":path,"resource":resource});
-                    if count > 0 {
-                        if remove {
-                            audit.write(
-                                db,
-                                ("RESOURCE", &resource),
-                                "NOTE_DETACHED",
-                                &value,
-                                &Value::Null,
-                            )?;
-                        } else {
-                            audit.write(
-                                db,
-                                ("RESOURCE", &resource),
-                                "NOTE_ATTACHED",
-                                &Value::Null,
-                                &value,
-                            )?;
-                        }
-                    }
-                    Ok(value)
-                }
-                _ => bail!("연결할 업무나 자료 하나를 선택하세요."),
-            }
-        }
+            ..
+        } => notes::link_document(
+            db,
+            audit,
+            document.context("문서를 확인할 수 없습니다.")?,
+            task.as_deref(),
+            resource.as_deref(),
+            remove,
+        ),
         Command::SaveExternal {
             source,
             mut source_key,
@@ -717,6 +691,9 @@ pub(crate) fn link(
         )?
     };
     if count > 0 {
+        if add {
+            notes::pin_if_needed(db, task, resource)?;
+        }
         let (before, after, kind) = if add {
             (Value::Null, value.clone(), "RESOURCE_LINKED")
         } else {

@@ -5,7 +5,10 @@ impl Console {
     pub(super) fn linked_page(resource: &Value) -> Page {
         let id = text(resource, "id").to_owned();
         match text(resource, "source_type") {
-            "NOTE" => Page::Note(text(resource, "source_key").to_owned()),
+            "NOTE" if resource["link_state"] == "live" => Page::LinkedNote {
+                path: text(resource, "path").into(),
+                document_id: text(resource, "document_id").into(),
+            },
             "EXCEL" => Page::Excel {
                 task: None,
                 id,
@@ -90,7 +93,7 @@ impl Console {
             return list.child(muted("검색 결과 없음", cx));
         }
         for item in hits.iter().take(PAGE) {
-            let (label, args) = match &self.page {
+            let (label, mut args) = match &self.page {
                 Page::Note(path) => {
                     let kind = text(item, "kind");
                     let title = text(item, "title");
@@ -115,9 +118,18 @@ impl Console {
                     json!({"path":item,"task":self.page.task_id()}),
                 ),
             };
+            let mut line = toolbar();
+            if matches!(self.page, Page::Note(_)) {
+                args["expected_revision"] = self.data.data["revision_id"].clone();
+                if args["task"].is_string() {
+                    let mut pin = args.clone();
+                    pin["mode"] = json!("pinned");
+                    line = line.child(self.operation("저장본 증거 고정", "link_document", pin, cx));
+                }
+            }
+            args["mode"] = json!("latest");
             list = list.child(
-                toolbar()
-                    .child(self.operation("연결", "link_document", args, cx))
+                line.child(self.operation("최신본 연결", "link_document", args, cx))
                     .child(div().flex_1().min_w_0().truncate().child(label)),
             );
         }
@@ -156,16 +168,25 @@ impl Console {
         }
         let mut panel = panel(cx)
             .child(backlinks)
-            .child(section("연결된 업무 · 자료"));
+            .child(section("연결된 업무 · 자료"))
+            .child(muted("최신본은 저장할 때마다 바뀝니다. 증거 고정은 현재 저장본만 보존하며 초안은 포함하지 않습니다.", cx));
         for task in rows(&data["tasks"]) {
             panel = panel.child(
                 toolbar()
+                    .child(muted(
+                        if task["mode"] == "pinned" {
+                            "증거 고정본"
+                        } else {
+                            "최신본"
+                        },
+                        cx,
+                    ))
                     .child(self.link(text(task, "title"), Page::Task(text(task, "id").into()), cx))
                     .child(
                         self.operation(
                             "해제",
-                            "link_document",
-                            json!({"path":path,"task":task["id"],"remove":true}),
+                            "unlink",
+                            json!({"resource":task["resource_id"],"task":task["id"]}),
                             cx,
                         )
                         .ghost(),
@@ -187,7 +208,7 @@ impl Console {
                     self.operation(
                         "해제",
                         "link_document",
-                        json!({"path":path,"resource":item["id"],"remove":true}),
+                        json!({"path":path,"resource":item["id"],"remove":true,"expected_revision":data["revision_id"]}),
                         cx,
                     )
                     .ghost(),
@@ -198,14 +219,35 @@ impl Console {
     }
 
     pub(super) fn resource_notes(&self, cx: &Cx) -> Div {
+        if matches!(self.page, Page::Resource(_)) && self.data.data["source_type"] == "NOTE" {
+            let data = &self.data.data;
+            return match text(data, "link_state") {
+                "live" => panel(cx).child(self.link("최신본 열기", Self::linked_page(data), cx)),
+                "pinned" => panel(cx).child(muted(format!("읽기 전용 증거 · {} · SHA-256 {}",
+                    text(data, "revision_id"), text(data, "content_hash")), cx)),
+                _ => panel(cx).child(muted("연결 끊김 · 원본 파일을 식별할 수 없습니다. 다른 파일로 자동 연결하지 않습니다.", cx)),
+            };
+        }
         if matches!(self.page, Page::Resource(_))
             && !matches!(text(&self.data.data, "source_type"), "CAPTURE" | "EXCEL")
         {
             return div();
         }
         let mut links = panel(cx).child(section("연결 문서"));
-        for path in rows(&self.data.resources).filter_map(Value::as_str) {
-            links = links.child(self.link(path, Page::Note(path.into()), cx));
+        for document in rows(&self.data.resources) {
+            let path = text(document, "path");
+            links = if document["link_state"] == "live" {
+                links.child(self.link(
+                    format!("최신본 · {path}"),
+                    Page::LinkedNote {
+                        path: path.into(),
+                        document_id: text(document, "document_id").into(),
+                    },
+                    cx,
+                ))
+            } else {
+                links.child(muted(format!("연결 끊김 · {path}"), cx))
+            };
         }
         links.child(self.link_picker(cx))
     }
@@ -213,6 +255,10 @@ impl Console {
     pub(super) fn task_note_picker(&self, cx: &Cx) -> Div {
         panel(cx)
             .child(section("내부 문서 연결"))
+            .child(muted(
+                "고정본이 필요하면 문서에서 업무를 찾아 ‘저장본 증거 고정’을 선택하세요.",
+                cx,
+            ))
             .child(self.link_picker(cx))
     }
 

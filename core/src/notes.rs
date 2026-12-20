@@ -13,6 +13,9 @@ use std::{
 };
 use uuid::Uuid;
 
+mod search;
+pub(crate) use search::SearchIndex;
+
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HISTORY: usize = 20;
 const MAX_DEPTH: usize = 16;
@@ -225,7 +228,7 @@ fn visit_notes(
     dir: &Path,
     prefix: &str,
     depth: usize,
-    matches: &impl Fn(&str, &Path) -> io::Result<bool>,
+    matches: &mut impl FnMut(&str, &Path, &Metadata) -> io::Result<bool>,
     found: &mut Vec<String>,
 ) -> Result<()> {
     for entry in fs::read_dir(dir)? {
@@ -236,7 +239,11 @@ fn visit_notes(
         if !portable_name(&name) || prefix.len() + name.len() > MAX_PATH {
             continue;
         }
-        let meta = entry.metadata()?;
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
         if is_link(&meta) {
             continue;
         }
@@ -249,7 +256,7 @@ fn visit_notes(
         } else if meta.is_file()
             && document_parts(&relative).is_some_and(|(stem, ext)| valid_document(stem, ext))
         {
-            match matches(&relative, &entry.path()) {
+            match matches(&relative, &entry.path(), &meta) {
                 Ok(true) => found.push(relative),
                 Ok(false) => {}
                 // An invalid external file must not block search or opening other notes.
@@ -331,6 +338,11 @@ impl Drop for Staged {
     }
 }
 
+mod documents;
+pub(crate) use documents::{
+    link_document, migrate_documents, pin_if_needed, rebind_documents, refresh_documents,
+};
+
 impl Store {
     fn notes_lock(&self) -> Result<MutexGuard<'_, ()>> {
         self.workspace_io
@@ -338,31 +350,13 @@ impl Store {
             .map_err(|_| anyhow::anyhow!("노트 저장소 잠금을 가져올 수 없습니다."))
     }
 
-    fn find_notes(&self, matches: impl Fn(&str, &Path) -> io::Result<bool>) -> Result<Vec<String>> {
-        let _guard = self.notes_lock()?;
-        let mut found = Vec::new();
-        in_directory(self.root(), "Notes", false, |dir| {
-            visit_notes(dir, "", 1, &matches, &mut found)
-        })?;
-        found.sort_unstable();
-        Ok(found)
-    }
-
     pub fn notes(&self, q: &str) -> Result<Vec<String>> {
-        let q = q.trim().to_lowercase();
-        let folded = q.chars().any(char::is_lowercase);
-        let contains = |s: &str| s.contains(&q) || (folded && s.to_lowercase().contains(&q));
-        self.find_notes(|name, path| Ok(contains(name) || contains(&read_text(path)?)))
+        self.search_notes(search::Query::Text(&q.trim().to_lowercase()))
     }
 
     pub fn backlinks(&self, path: &str) -> Result<Vec<String>> {
         validate_path(path)?;
-        self.find_notes(|name, source| {
-            Ok(name != path
-                && name.ends_with(".md")
-                && targets(&read_text(source)?)
-                    .any(|(_, stem, ext)| path.strip_suffix(ext) == Some(stem)))
-        })
+        self.search_notes(search::Query::Backlink(path))
     }
 
     pub fn note(&self, path: &str) -> Result<String> {
@@ -379,8 +373,10 @@ impl Store {
     pub fn note_versions(&self, path: &str) -> Result<Vec<String>> {
         validate_path(path)?;
         let _guard = self.notes_lock()?;
-        let mut ids =
-            in_directory(self.root(), &history_dir(path), false, versions)?.unwrap_or_default();
+        let Some(history) = self.document_history(path)? else {
+            return Ok(Vec::new());
+        };
+        let mut ids = in_directory(self.root(), &history, false, versions)?.unwrap_or_default();
         ids.truncate(MAX_HISTORY);
         Ok(ids)
     }
@@ -389,7 +385,10 @@ impl Store {
         validate_path(path)?;
         ensure!(version_time(version).is_some(), "잘못된 노트 버전입니다.");
         let _guard = self.notes_lock()?;
-        in_directory(self.root(), &history_dir(path), false, |dir| {
+        let history = self
+            .document_history(path)?
+            .context("노트 이력이 없습니다.")?;
+        in_directory(self.root(), &history, false, |dir| {
             read_text(&dir.join(format!("{version}.txt"))).context("노트 버전을 읽을 수 없습니다.")
         })?
         .context("노트 이력이 없습니다.")
@@ -397,6 +396,27 @@ impl Store {
 
     /// `None` is create-only. Updates compare exact text, including BOM and line endings.
     pub fn save_document(&self, path: &str, expected: Option<&str>, body: &str) -> Result<()> {
+        self.write_document(path, expected, None, body)
+    }
+
+    /// Reject stale editor drafts even if the replacement has identical text.
+    pub fn save_document_revision(
+        &self,
+        path: &str,
+        expected: &str,
+        revision: &str,
+        body: &str,
+    ) -> Result<()> {
+        self.write_document(path, Some(expected), Some(revision), body)
+    }
+
+    fn write_document(
+        &self,
+        path: &str,
+        expected: Option<&str>,
+        revision: Option<&str>,
+        body: &str,
+    ) -> Result<()> {
         validate_path(path)?;
         ensure!(
             body.len() <= MAX_BYTES && expected.is_none_or(|old| old.len() <= MAX_BYTES),
@@ -413,20 +433,33 @@ impl Store {
                 let Some(old) = expected else {
                     let new = Staged::write(dir, body)?;
                     // Linking a complete sibling file publishes it atomically without clobbering.
-                    return match fs::hard_link(&new.0, target) {
-                        Ok(()) => Ok(()),
-                        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                            bail!("같은 이름의 노트가 이미 있습니다.")
-                        }
-                        Err(e) => Err(e).context("새 노트를 저장할 수 없습니다."),
-                    };
+                    return documents::save(
+                        self,
+                        path,
+                        None,
+                        documents::file_key(&new.0)?,
+                        body,
+                        || match fs::hard_link(&new.0, target) {
+                            Ok(()) => Ok(()),
+                            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                                bail!("같은 이름의 노트가 이미 있습니다.")
+                            }
+                            Err(e) => Err(e).context("새 노트를 저장할 수 없습니다."),
+                        },
+                    );
                 };
-                check_current(&target, old)?;
+                let (doc, key, current) = self.tracked(path).context(CONFLICT)?;
+                ensure!(
+                    current == old && revision.is_none_or(|rev| rev == doc.revision),
+                    CONFLICT
+                );
+                drop(current);
                 if old == body {
                     return Ok(());
                 }
                 let new = Staged::write(dir, body)?;
-                in_directory(self.root(), &history_dir(path), true, |history| {
+                let history_dir = doc.history.clone();
+                in_directory(self.root(), &history_dir, true, |history| {
                     let ids = versions(history)?;
                     let mut now = Utc::now().naive_utc();
                     if let Some(last) = ids.first().and_then(|id| version_time(id)) {
@@ -445,13 +478,25 @@ impl Store {
                     for id in ids.iter().skip(MAX_HISTORY) {
                         fs::remove_file(history.join(format!("{id}.txt")))?;
                     }
-                    previous
-                        .rename(&snapshot)
-                        .context("이전 노트 버전을 보관할 수 없습니다.")?;
-                    if let Err(e) = new.rename(&target) {
-                        let _ = fs::remove_file(snapshot);
-                        return Err(e).context("노트를 교체할 수 없습니다.");
-                    }
+                    documents::save(
+                        self,
+                        path,
+                        Some(doc),
+                        documents::file_key(&new.0)?,
+                        body,
+                        || {
+                            ensure!(documents::file_key(&target)? == key, CONFLICT);
+                            check_current(&target, old)?;
+                            previous
+                                .rename(&snapshot)
+                                .context("이전 노트 버전을 보관할 수 없습니다.")?;
+                            if let Err(e) = new.rename(&target) {
+                                let _ = fs::remove_file(snapshot);
+                                return Err(e).context("노트를 교체할 수 없습니다.");
+                            }
+                            Ok(())
+                        },
+                    )?;
                     // Only evict an old revision once its replacement has committed.
                     if let Some(id) = ids.get(MAX_HISTORY - 1) {
                         let _ = fs::remove_file(history.join(format!("{id}.txt")));

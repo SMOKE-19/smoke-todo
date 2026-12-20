@@ -2,6 +2,8 @@
 
 mod assistant;
 mod capture;
+#[cfg(windows)]
+mod clipboard;
 mod detail;
 mod forest;
 #[cfg(windows)]
@@ -60,6 +62,8 @@ struct Console {
     ui: forest::Workbench,
     button_index: std::cell::Cell<usize>,
     store: Store,
+    #[cfg(feature = "ux-probe")]
+    study: Option<ux_probe::Study>,
     page: Page,
     offset: usize,
     generation: u64,
@@ -123,6 +127,8 @@ impl Console {
             focus: cx.focus_handle(),
             ui: Default::default(),
             button_index: Default::default(),
+            #[cfg(feature = "ux-probe")]
+            study: ux_probe::Study::open(&store),
             store,
             page: Page::Board("INBOX".into()),
             offset: 0,
@@ -351,6 +357,10 @@ impl Console {
                 self.title.read(cx).focus_handle(cx).focus(w, cx);
             }
         }
+        #[cfg(feature = "ux-probe")]
+        if let Some(study) = &mut self.study {
+            study.navigate(&page);
+        }
         self.page = page;
         if matches!(self.page, Page::Palette) {
             self.search.read(cx).focus_handle(cx).focus(w, cx);
@@ -385,6 +395,9 @@ impl Console {
                             .image
                             .take()
                             .map(|bytes| Arc::new(Image::from_bytes(ImageFormat::Png, bytes)));
+                        if let Page::LinkedNote { path, .. } = &s.page {
+                            s.page = Page::Note(path.clone());
+                        }
                         s.data = data;
                         s.note_pending = matches!(s.page, Page::Note(_));
                     }
@@ -417,6 +430,10 @@ impl Console {
             let result = job.await;
             let _ = weak.update_in(cx, |s, w, c| {
                 s.saving = false;
+                #[cfg(feature = "ux-probe")]
+                if let Some(study) = &mut s.study {
+                    study.submitted(&s.page, &result);
+                }
                 match result {
                     Ok(result) => {
                         s.form = None;

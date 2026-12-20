@@ -7,50 +7,57 @@ pub fn verdict_color(value: &str, cx: &Cx) -> Hsla {
     match value {
         "PASS" => t.success,
         "FAIL" => t.danger,
-        "UNKNOWN" => t.warning,
+        "UNKNOWN" | "recheck" | "evidence_mismatch" => t.warning,
         _ => t.muted_foreground,
     }
 }
 
-pub fn outcome(run: &Value) -> String {
-    match text(run, "state") {
-        "finished" => text(run, "verdict").into(),
-        "errored" if text(run, "error").contains("TIMEOUT") => "시간 초과".into(),
-        "" => "미실행".into(),
-        state => display(state).into(),
+pub fn current_label(current: &str) -> &str {
+    match current {
+        "not_run" => "미실행",
+        "unconfigured" => "검증기 미설정",
+        "evidence_mismatch" => "증거 불일치 · 재확인 필요",
+        "recheck" => "재확인 필요",
+        "UNKNOWN" => "UNKNOWN (판단 불가)",
+        _ => display(current),
     }
+}
+
+pub fn run_state(run: &Value) -> &str {
+    match text(run, "state") {
+        "errored" => match text(run, "error") {
+            "TIMEOUT" => "시간 초과",
+            "EVIDENCE_CHANGED" | "INPUT_CHANGED" => "증거 불일치",
+            error if error.starts_with("INTERRUPTED") => "실행 중단",
+            _ => "실행 오류",
+        },
+        "" => "미실행",
+        state => display(state),
+    }
+}
+
+pub fn verification_time(value: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .map(|d| {
+            d.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_else(|_| value.into())
 }
 
 impl Console {
     pub(super) fn verdicts(&self, summary: &Value, compact: bool, cx: &Cx) -> Div {
         let mut bar = toolbar().gap_2();
-        for (value, icon) in [("PASS", "✓"), ("FAIL", "×"), ("UNKNOWN", "?")] {
-            let count = rows(&summary["checks"])
-                .filter(|r| r["verdict"] == value)
-                .count();
-            if count > 0 || !compact {
-                let color = verdict_color(value, cx);
-                let label = muted(format!("{icon} {count} {value}"), cx).text_color(color);
+        if let Some(counts) = summary["counts"].as_object() {
+            for (current, count) in counts {
+                let label = muted(format!("{} {count}", current_label(current)), cx)
+                    .text_color(verdict_color(current, cx));
                 bar = bar.child(if compact {
                     label
                 } else {
                     label.rounded_md().bg(cx.theme().secondary).p_2()
                 });
-            }
-        }
-        for state in [
-            "실행 중",
-            "실행 대기",
-            "미실행",
-            "실행 오류",
-            "시간 초과",
-            "실행 취소",
-        ] {
-            let n = rows(&summary["checks"])
-                .filter(|r| outcome(&r["run"]) == state)
-                .count();
-            if n > 0 {
-                bar = bar.child(muted(format!("{state} {n}"), cx));
             }
         }
         bar
@@ -113,7 +120,7 @@ impl Console {
                 .border_t_1()
                 .border_color(cx.theme().border)
                 .child(muted(
-                    format!("검증 상태   ·   채택 명세 v{}", summary["number"]),
+                    format!("현재 검증 상태   ·   채택 명세 v{}", summary["number"]),
                     cx,
                 )),
         )

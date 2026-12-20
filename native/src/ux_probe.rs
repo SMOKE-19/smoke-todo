@@ -2,6 +2,9 @@
 use super::*;
 use std::{cell::RefCell, fs, time::Instant};
 
+mod study;
+pub(super) use study::Study;
+
 thread_local! {
     static GEOMETRY: RefCell<Value> = RefCell::new(json!({}));
 }

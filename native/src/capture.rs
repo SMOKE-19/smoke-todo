@@ -119,65 +119,37 @@ impl Console {
 }
 
 #[cfg(any(windows, test))]
-mod files {
-    use super::{PathBuf, Result, Store, Value, ensure, fs, json, key, prepare_folder, text};
-    use serde::{Deserialize, Serialize};
-    use std::io::Write;
-    use std::path::Path;
+mod topology;
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct Area {
-        pub left: i32,
-        pub top: i32,
-        pub width: i32,
-        pub height: i32,
-    }
+#[cfg(any(windows, test))]
+mod files {
+    use super::topology::{Area, Topology};
+    use super::{PathBuf, Result, Store, Value, fs, json, key, prepare_folder, text};
+    use smoke_todo_core::image::{DynamicImage, RgbaImage};
+    use std::io::Write;
 
     impl Area {
-        pub fn crop(self, x: u32, y: u32, width: u32, height: u32) -> Result<Self> {
-            ensure!(
-                width > 0
-                    && height > 0
-                    && self.width > 0
-                    && self.height > 0
-                    && x.checked_add(width).is_some_and(|n| n <= self.width as u32)
-                    && y.checked_add(height)
-                        .is_some_and(|n| n <= self.height as u32),
-                "캡처 영역이 잘못됐습니다."
-            );
-            Ok(Self {
-                left: self.left + x as i32,
-                top: self.top + y as i32,
-                width: width as i32,
-                height: height as i32,
-            })
+        // The DIB is top-down BGRA, the capture store expects opaque RGBA.
+        pub fn read_bgra(self, source: &[u8], area: Area) -> Result<DynamicImage, String> {
+            let stride = self.width as usize * 4;
+            let offset = (area.left - self.left) as usize * 4;
+            let row_size = area.width as usize * 4;
+            let mut rgba = Vec::with_capacity(row_size * area.height as usize);
+            for row in source
+                .chunks_exact(stride)
+                .skip((area.top - self.top) as usize)
+                .take(area.height as usize)
+            {
+                rgba.extend_from_slice(&row[offset..offset + row_size]);
+            }
+            for pixel in rgba.as_chunks_mut::<4>().0 {
+                pixel.swap(0, 2);
+                pixel[3] = 255;
+            }
+            let image = RgbaImage::from_raw(area.width as u32, area.height as u32, rgba)
+                .ok_or("Windows 화면 캡처에 실패했습니다")?;
+            Ok(DynamicImage::ImageRgba8(image))
         }
-    }
-
-    pub fn last_area(root: &Path, desktop: Area) -> Result<Area> {
-        let saved = fs::read(root.join("cache/last-region.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<(Area, Area)>(&b).ok());
-        let Some((previous, area)) = saved else {
-            anyhow::bail!("먼저 영역을 지정해 캡처하세요.");
-        };
-        ensure!(
-            previous == desktop
-                && area.width > 0
-                && area.height > 0
-                && area.left >= desktop.left
-                && area.top >= desktop.top
-                && area
-                    .left
-                    .checked_add(area.width)
-                    .is_some_and(|v| v <= desktop.left + desktop.width)
-                && area
-                    .top
-                    .checked_add(area.height)
-                    .is_some_and(|v| v <= desktop.top + desktop.height),
-            "화면 구성이 변경됐습니다. 영역을 다시 지정하세요."
-        );
-        Ok(area)
     }
 
     fn export(store: &Store, resource: &Value, directory: &str) -> Result<PathBuf> {
@@ -196,7 +168,7 @@ mod files {
 
     pub struct Shot {
         pub image: smoke_todo_core::image::DynamicImage,
-        pub desktop: Area,
+        pub topology: Topology,
         pub area: Area,
         pub region: bool,
     }
@@ -232,14 +204,10 @@ mod files {
             )?;
             // A full monitor capture should not replace the user's last region.
             let mut message = "캡처함에 저장했습니다.".to_string();
-            if self.region || area != self.area {
-                let path = store.root().join("cache/last-region.json");
-                let tmp = path.with_extension("tmp");
-                if let Err(e) = fs::write(&tmp, serde_json::to_vec(&(self.desktop, area))?)
-                    .and_then(|_| fs::rename(&tmp, &path))
-                {
-                    message.push_str(&format!(" 마지막 영역 기록 실패: {e}"));
-                }
+            if (self.region || area != self.area)
+                && let Err(e) = self.topology.remember(store.root(), area)
+            {
+                message.push_str(&format!(" 마지막 영역 기록 실패: {e}"));
             }
             let mut failed = false;
             if let Some(dir) = auto_folder {
@@ -259,57 +227,117 @@ mod files {
     fn crop_repeats_absolute_pixels_and_exports_without_overwriting() {
         let base = std::env::temp_dir().join(format!("smoke-capture-{}", key()));
         let store = Store::open(base.join("data")).unwrap();
+        use super::topology::Display;
+        use smoke_todo_core::image::{ImageFormat, Rgba};
         let desktop = Area {
-            left: -800,
+            left: -60,
             top: 0,
-            width: 1600,
-            height: 600,
+            width: 160,
+            height: 120,
         };
+        let layout = |reverse: bool| {
+            let mut displays = vec![
+                Display {
+                    device_path: "left".into(),
+                    bounds: desktop.crop(0, 0, 60, 120).unwrap(),
+                    dpi: 120,
+                    primary: false,
+                    rotation: 0,
+                },
+                Display {
+                    device_path: "right".into(),
+                    bounds: desktop.crop(60, 0, 100, 120).unwrap(),
+                    dpi: 144,
+                    primary: true,
+                    rotation: 0,
+                },
+            ];
+            if reverse {
+                displays.reverse();
+                displays[0].device_path.make_ascii_uppercase();
+            }
+            Topology::new(desktop, displays)
+        };
+        // A physical-pixel grid crosses the two monitors at x=0. Both crops
+        // must match the reference PNG, including B/R order and alpha.
+        let mut bgra = Vec::new();
+        for y in 0..120u8 {
+            for x in 0..160u8 {
+                bgra.extend_from_slice(&[x ^ y, y, x, 0]);
+            }
+        }
+        let reference = RgbaImage::from_fn(40, 30, |x, y| {
+            let (x, y) = (x as u8 + 40, y as u8 + 60);
+            Rgba([x, y, x ^ y, 255])
+        });
+        let baseline = base.join("reference.png");
+        reference
+            .save_with_format(&baseline, ImageFormat::Png)
+            .unwrap();
+        let area = desktop.crop(30, 40, 100, 80).unwrap();
         let shot = Shot {
-            image: smoke_todo_core::image::DynamicImage::new_rgb8(100, 80),
-            desktop,
-            area: desktop.crop(30, 40, 100, 80).unwrap(),
+            image: desktop.read_bgra(&bgra, area).unwrap(),
+            topology: layout(false),
+            area,
             region: true,
         };
         let input = json!({"title":"테스트","x":10,"y":20,"width":40,"height":30});
         let dir = base.join("한글 폴더");
-        assert!(last_area(store.root(), desktop).is_err());
+        assert!(
+            shot.topology
+                .repeat(store.root(), Ok, || layout(false))
+                .is_err()
+        );
         shot.save(&store, &input, None).unwrap();
         assert!(!dir.exists());
-        assert_eq!(
-            last_area(store.root(), desktop).unwrap(),
-            Area {
-                left: -760,
-                top: 60,
-                width: 40,
-                height: 30
-            }
-        );
-        assert!(
-            last_area(
-                store.root(),
-                Area {
-                    width: 1200,
-                    ..desktop
-                }
-            )
-            .is_err()
-        );
         assert!(shot.area.crop(u32::MAX, 0, 2, 2).is_err());
-        for _ in 0..2 {
-            assert_eq!(
-                shot.save(&store, &input, dir.to_str()).unwrap()["export_failed"],
-                false
-            );
-        }
+        assert_eq!(
+            shot.save(&store, &input, dir.to_str()).unwrap()["export_failed"],
+            false
+        );
+        let topology = layout(true);
+        let (image, area) = topology
+            .repeat(
+                store.root(),
+                |area| {
+                    assert_eq!(
+                        area,
+                        Area {
+                            left: -20,
+                            top: 60,
+                            width: 40,
+                            height: 30
+                        }
+                    );
+                    Ok((desktop.read_bgra(&bgra, area).unwrap(), area))
+                },
+                || layout(false),
+            )
+            .unwrap();
+        let repeated = Shot {
+            image,
+            topology,
+            area,
+            region: true,
+        };
+        let initial = json!({"title":"다시 캡처","x":0,"y":0,"width":40,"height":30});
+        assert_eq!(
+            repeated.save(&store, &initial, dir.to_str()).unwrap()["export_failed"],
+            false
+        );
         let files: Vec<_> = fs::read_dir(&dir)
             .unwrap()
             .map(|e| e.unwrap().path())
             .collect();
         assert_eq!(files.len(), 2);
         let png = fs::read(&files[0]).unwrap();
-        let image = smoke_todo_core::image::load_from_memory(&png).unwrap();
-        assert_eq!((image.width(), image.height()), (40, 30));
+        let expected = smoke_todo_core::image::open(baseline).unwrap().into_rgba8();
+        for file in &files {
+            assert_eq!(
+                smoke_todo_core::image::open(file).unwrap().into_rgba8(),
+                expected
+            );
+        }
         let changed = json!({"title":"오류","x":0,"y":0,"width":50,"height":30});
         assert_eq!(
             shot.save(&store, &changed, files[0].to_str()).unwrap()["export_failed"],
@@ -331,7 +359,9 @@ mod files {
 }
 
 #[cfg(windows)]
-pub use files::{Area, Shot, last_area};
+pub use files::Shot;
+#[cfg(windows)]
+pub use topology::{Area, Display, RESELECT, Topology};
 
 #[cfg(windows)]
 pub enum Outcome {

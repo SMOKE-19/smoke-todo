@@ -31,7 +31,12 @@ pub struct Store {
     db: Arc<Mutex<Connection>>,
     rag: Arc<Mutex<()>>,
     workspace_io: Arc<Mutex<()>>,
+    note_index: Arc<Mutex<notes::SearchIndex>>,
+    evidence_cache: Arc<contracts::EvidenceCache>,
     wake: SyncSender<()>,
+    worker: Option<Arc<background::Worker>>,
+    // Keep the 0.2.5 desktop lock until the last connection (including the worker) closes.
+    _lock: Arc<std::fs::File>,
 }
 
 impl Store {
@@ -43,7 +48,51 @@ impl Store {
         root: PathBuf,
         observer: impl Fn(i64, i64) + Send + 'static,
     ) -> Result<Self> {
-        backup::apply_pending(&root)?;
+        Self::start(root, true, observer)
+    }
+
+    /// A saved workspace disappearing between selection and startup must not become a new one.
+    pub fn resume_with_job_observer(
+        root: PathBuf,
+        observer: impl Fn(i64, i64) + Send + 'static,
+    ) -> Result<Self> {
+        Self::start(root, false, observer)
+    }
+
+    fn start(
+        root: PathBuf,
+        allow_create: bool,
+        observer: impl Fn(i64, i64) + Send + 'static,
+    ) -> Result<Self> {
+        if allow_create && let Some(parent) = root.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let lock = backup::lock(&root)?;
+        // A successful first open leaves a persistent marker in the existing lock file.
+        // A missing drive or a deleted DB must not silently become a new empty store.
+        let first = lock.metadata()?.len() == 0;
+        let db = backup::open_workspace(&root, allow_create && first)?;
+        if first {
+            lock.set_len(1)?;
+            lock.sync_all()?;
+        }
+        let (wake, receiver) = sync_channel(1);
+        let mut store = Self {
+            root: Arc::new(root),
+            db: Arc::new(Mutex::new(db)),
+            rag: Arc::new(Mutex::new(())),
+            workspace_io: Arc::new(Mutex::new(())),
+            note_index: Default::default(),
+            evidence_cache: Default::default(),
+            wake,
+            worker: None,
+            _lock: Arc::new(lock),
+        };
+        store.worker = Some(Arc::new(background::start(&store, receiver, observer)?));
+        Ok(store)
+    }
+
+    fn open_database(root: &Path, create: bool) -> Result<Connection> {
         for dir in [
             "database",
             "assets/captures",
@@ -58,18 +107,39 @@ impl Store {
             "assets/excel",
             "cache/verification",
         ] {
-            std::fs::create_dir_all(root.join(dir))?;
+            backup::create_directory(root, dir)?;
         }
-        let db = Connection::open(root.join("database/work.sqlite"))?;
+        let mut flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE;
+        if create {
+            flags |= rusqlite::OpenFlags::SQLITE_OPEN_CREATE;
+        }
+        let db = Connection::open_with_flags(root.join(backup::DATABASE), flags)?;
         db.busy_timeout(Duration::from_secs(3))?;
         db.execute_batch(
             "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
                           PRAGMA cache_size=-2048; PRAGMA mmap_size=0;",
         )?;
+        Self::migrate(&db, root, create)?;
+        // Never silently repeat a verifier with possible external side effects after a crash.
+        db.execute("UPDATE verification_runs SET state='errored',finished_at=?1,
+            result='{\"error\":\"INTERRUPTED: application stopped during verification\"}'
+            WHERE state='running' OR (state='queued' AND EXISTS(
+                SELECT 1 FROM jobs WHERE kind='verification' AND target=verification_runs.id AND state='running'))",
+            [model::now()])?;
+        db.execute("UPDATE jobs SET state='failed',error='INTERRUPTED' WHERE kind='verification' AND state='running'",[])?;
+        contracts::recover_workspaces(root, &db)?;
+        db.execute(
+            "UPDATE jobs SET state='queued',rerun=0 WHERE state='running'",
+            [],
+        )?;
+        Ok(db)
+    }
+
+    fn migrate(db: &Connection, root: &Path, create: bool) -> Result<()> {
         let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         ensure!(
-            version <= 4,
-            "This database requires a newer version of Smoke Todo"
+            (1..=4).contains(&version) || (create && version == 0),
+            "지원하지 않거나 초기화되지 않은 Smoke Todo 데이터입니다."
         );
         if version == 0 {
             // Schema and version must commit together.
@@ -109,28 +179,8 @@ impl Store {
             )?;
             tx.commit()?;
         }
-        // Never silently repeat a verifier with possible external side effects after a crash.
-        db.execute("UPDATE verification_runs SET state='errored',finished_at=?1,
-            result='{\"error\":\"INTERRUPTED: application stopped during verification\"}'
-            WHERE state='running' OR (state='queued' AND EXISTS(
-                SELECT 1 FROM jobs WHERE kind='verification' AND target=verification_runs.id AND state='running'))",
-            [model::now()])?;
-        db.execute("UPDATE jobs SET state='failed',error='INTERRUPTED' WHERE kind='verification' AND state='running'",[])?;
-        contracts::recover_workspaces(&root, &db)?;
-        db.execute(
-            "UPDATE jobs SET state='queued',rerun=0 WHERE state='running'",
-            [],
-        )?;
-        let (wake, receiver) = sync_channel(1);
-        let store = Self {
-            root: Arc::new(root),
-            db: Arc::new(Mutex::new(db)),
-            rag: Arc::new(Mutex::new(())),
-            workspace_io: Arc::new(Mutex::new(())),
-            wake,
-        };
-        background::start(&store, receiver, observer)?;
-        Ok(store)
+        notes::migrate_documents(db, root)?;
+        Ok(())
     }
 
     pub fn root(&self) -> &Path {

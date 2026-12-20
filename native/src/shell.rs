@@ -532,7 +532,7 @@ impl Console {
                 let mut args = request.clone();
                 args["key"] = json!(key());
                 let apply = move |store: &Store| {
-                    native::paste_excel(store, serde_json::from_value(args.clone())?)
+                    clipboard::paste_excel(store, serde_json::from_value(args.clone())?)
                         .map_err(anyhow::Error::msg)
                 };
                 if archive {
@@ -811,13 +811,13 @@ impl Console {
         {
             bar = bar.child(self.button(label, cx, move |s, w, c| {
                 s.submit(
-                    move |store| match native::clipboard(kind).map_err(anyhow::Error::msg)? {
-                        native::Clipboard::Text(value) => command(
+                    move |store| match clipboard::read(kind).map_err(anyhow::Error::msg)? {
+                        clipboard::Clipboard::Text(value) => command(
                             store,
                             "save_note",
                             json!({"title":"클립보드 메모","text":value}),
                         ),
-                        native::Clipboard::Image(image) => {
+                        clipboard::Clipboard::Image(image) => {
                             store.save_image(&key(), &image, "클립보드 이미지", None, true)
                         }
                     },

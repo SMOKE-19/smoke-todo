@@ -39,7 +39,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 EndPaint(hwnd, &paint);
                 0
             }
-            WM_KILLFOCUS | WM_CANCELMODE | WM_DISPLAYCHANGE | WM_CLOSE => {
+            WM_KILLFOCUS | WM_CANCELMODE | WM_DISPLAYCHANGE | WM_DPICHANGED | WM_CLOSE => {
                 PostMessageW(hwnd, WM_APP, 0, 0);
                 0
             }
@@ -274,6 +274,10 @@ unsafe fn compose(
 }
 
 pub fn select(source: HDC, screen: Area) -> Result<Option<Area>, String> {
+    // WM_MOUSEMOVE / button messages encode signed 16-bit client coordinates.
+    if screen.width > i16::MAX.into() || screen.height > i16::MAX.into() {
+        return Err("영역 선택 화면이 너무 큽니다.".into());
+    }
     // The capture thread owns this class and its message queue for one selection.
     unsafe {
         let frame = Frame::new(source, screen)?;

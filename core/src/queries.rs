@@ -83,24 +83,15 @@ impl Store {
             }
             return Ok(Value::Array(hits));
         }
+        if name == "note_links" {
+            return self.note_links(text(&args, "path")?, args["include_text"] == true);
+        }
+        if matches!(name, "resource_notes" | "resource" | "resources") {
+            return self.linked_documents(name, text(&args, "id")?, limit, offset);
+        }
         let guard = self.db()?;
         let db = &*guard;
         match name {
-            "note_links" => {
-                let path = text(&args,"path")?;
-                Ok(json!({
-                    "tasks":collect(db,"SELECT json_object('id',t.id,'title',t.body->>'title')
-                        FROM resources r JOIN context_links c ON c.resource_id=r.id JOIN tasks t ON t.id=c.task_id
-                        WHERE r.source_type='NOTE' AND r.source_key=?1 ORDER BY c.linked_at DESC,t.id",
-                        &[&path], |r| parse(r,0))?,
-                    "resources":collect(db,"SELECT json_object('id',r.id,'title',r.body->>'title',
-                        'source_type',r.source_type,'resource_type',r.body->>'resource_type')
-                        FROM note_attachments a JOIN resources r ON r.id=a.resource_id WHERE a.path=?1 ORDER BY a.rowid DESC",
-                        &[&path], |r| parse(r,0))?
-                }))
-            }
-            "resource_notes" => collect(db,"SELECT path FROM note_attachments WHERE resource_id=?1 ORDER BY path",
-                &[&text(&args,"id")?],|r| Ok(Value::String(r.get(0)?))),
             "note_targets" => collect(db,"SELECT json_object('kind','task','id',id,'title',body->>'title') AS item,
                     body->>'updated_at' AS stamp FROM tasks WHERE status<>'ARCHIVED' AND (instr(lower(body->>'title'),lower(?1)) OR id=?1)
                 UNION ALL SELECT json_object('kind',source_type,'id',id,'title',body->>'title'),body->>'created_at'
@@ -117,11 +108,12 @@ impl Store {
                 FROM tasks WHERE instr(title_key,?1)>0 OR ?1='' OR id=?1
                 ORDER BY json_extract(body,'$.updated_at') DESC,id LIMIT ?2 OFFSET ?3",
                 &[&model::title_key(args["q"].as_str().unwrap_or("")),&limit,&offset], |r| parse(r,0)),
-            "resource" => {
-                let body: String = db.query_row("SELECT body FROM resources WHERE id=?1", [text(&args,"id")?], |r| r.get(0))?;
-                Ok(serde_json::from_str(&body)?)
-            }
-            "check_summary" => contracts::check_summary(db,text(&args,"id")?),
+            "check_summary" => {
+                let mut summary = contracts::check_summary(db, text(&args, "id")?)?;
+                drop(guard);
+                contracts::finish_summary(self, &mut summary)?;
+                Ok(summary)
+            },
             "task_picker" => collect(db, "SELECT json_object('id',id,'title',body->>'title') FROM tasks
                 WHERE instr(lower(body->>'title'),lower(?1)) OR id=?1 ORDER BY rowid DESC LIMIT ?2 OFFSET ?3",
                 &[&text(&args,"q")?,&limit,&offset], |r|parse(r,0)),
@@ -133,7 +125,7 @@ impl Store {
                 let day = args["day"].as_str();
                 let start = args["day_start"].as_str();
                 let end = args["day_end"].as_str();
-                collect(db, "SELECT json_object('id',id,'title',json_extract(body,'$.title'),'project_id',project_id,
+                let mut cards = collect(db, "SELECT json_object('id',id,'title',json_extract(body,'$.title'),'project_id',project_id,
                     'status',status,'priority',priority,'revision',json_extract(body,'$.revision'),
                     'scheduled_at',scheduled_at,'due_at',due_at,'board_order',board_order,
                     'archived_from',body->>'archived_from','lifecycle',body->>'lifecycle','objective',body->>'objective',
@@ -151,7 +143,14 @@ impl Store {
                             row["summary"] = contracts::check_summary(db,text(&row,"id")?)?;
                         }
                         Ok(row)
-                    })
+                    })?;
+                drop(guard);
+                if args["checks"] == true {
+                    for card in cards.as_array_mut().unwrap() {
+                        contracts::finish_summary(self, &mut card["summary"])?;
+                    }
+                }
+                Ok(cards)
             }
             "projects" => collect(db, "SELECT json_object('id',id,'title',title,'color',color) FROM projects ORDER BY title,id LIMIT ?1 OFFSET ?2",
                 &[&limit,&offset], |r| parse(r,0)),
@@ -204,8 +203,6 @@ impl Store {
                     WHERE from_id IN visible AND to_id IN visible ORDER BY from_id,to_id,kind LIMIT 1000",
                     &[&limit,&offset], |r| parse(r,0))?
             })),
-            "resources" => collect(db, "SELECT r.body FROM context_links c JOIN resources r ON r.id=c.resource_id WHERE c.task_id=?1
-                ORDER BY c.linked_at DESC,r.id LIMIT ?2 OFFSET ?3", &[&text(&args,"id")?,&limit,&offset], |r| parse(r,0)),
             "captures" => collect(db, "SELECT body FROM resources r WHERE source_type='CAPTURE'
                 AND (NOT ?1 OR NOT EXISTS(SELECT 1 FROM context_links c WHERE c.resource_id=r.id))
                 ORDER BY rowid DESC LIMIT ?2 OFFSET ?3", &[&args["inbox"].as_bool().unwrap_or(false),&limit,&offset], |r| parse(r,0)),

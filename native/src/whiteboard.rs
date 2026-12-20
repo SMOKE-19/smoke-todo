@@ -276,6 +276,7 @@ impl Figure {
 // The preview is deliberately lossy. Only append to the original document when saving;
 // in particular, never rewrite imported elements from the subset that we can paint.
 struct Sheet {
+    document_id: String,
     original: Arc<String>,
     paper: Rgba,
     imported: Vec<Figure>,
@@ -311,6 +312,7 @@ impl Sheet {
             .map(Figure::bounds)
             .reduce(|a, b| a.union(&b));
         Ok(Self {
+            document_id: String::new(),
             original: Arc::new(source),
             paper,
             imported,
@@ -444,12 +446,15 @@ impl Console {
         board.error = None;
         board.sheets.retain(|_, s| !s.added.is_empty());
         let path = text(&self.data.data, "path");
+        let document_id = text(&self.data.data, "document_id");
         if let Some(sheet) = board.sheets.get_mut(path) {
-            sheet.stale = sheet.original.as_str() != text(&self.data.data, "text");
+            sheet.stale = sheet.original.as_str() != text(&self.data.data, "text")
+                || sheet.document_id != document_id;
             sheet.include_draft();
         } else {
             match Sheet::open(text(&self.data.data, "text").to_owned()) {
-                Ok(sheet) => {
+                Ok(mut sheet) => {
+                    sheet.document_id = document_id.to_owned();
                     board.sheets.insert(path.into(), sheet);
                 }
                 Err(e) => board.error = Some(e.to_string()),
@@ -477,13 +482,18 @@ impl Console {
             .get(path)
             .ok_or_else(|| anyhow::anyhow!("화이트보드를 열 수 없습니다."))?;
         ensure!(!sheet.added.is_empty(), "저장할 변경 사항이 없습니다.");
+        ensure!(
+            !sheet.stale,
+            "원본이 변경되었습니다. 그림을 다시 불러오세요."
+        );
+        let revision = text(&self.data.data, "revision_id").to_owned();
         let expected = sheet.original.clone();
         let added = sheet.added.clone();
         let path = path.to_owned();
         self.submit(
             move |store| {
                 let body = Sheet::append(&expected, &added)?;
-                store.save_document(&path, Some(&expected), &body)?;
+                store.save_document_revision(&path, &expected, &revision, &body)?;
                 Ok(json!({"saved_board":path, "message":"화이트보드를 저장했습니다."}))
             },
             w,
@@ -530,10 +540,11 @@ impl Console {
         };
         let body = sheet.original.clone();
         let expected = text(&self.data.data, "text").to_owned();
+        let revision = text(&self.data.data, "revision_id").to_owned();
         let path = path.to_owned();
         self.submit(
             move |store| {
-                store.save_document(&path, Some(&expected), &body)?;
+                store.save_document_revision(&path, &expected, &revision, &body)?;
                 Ok(json!({"saved_board":path,"message":"이전 버전으로 복원했습니다."}))
             },
             w,
