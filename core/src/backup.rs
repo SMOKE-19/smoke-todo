@@ -8,6 +8,8 @@ use rusqlite::OpenFlags;
 use std::{fs, path::Component};
 
 const DATABASE: &str = "database/work.sqlite";
+const MANIFEST_LIMIT: u64 = 32 * 1024 * 1024;
+const MANAGED_FILES: [&str; 3] = ["workspaces", "Notes", "note-history"];
 
 fn sync_file(path: &Path) -> Result<()> {
     // Windows FlushFileBuffers requires a handle opened with write access.
@@ -20,7 +22,7 @@ fn open_snapshot(root: &Path) -> Result<Connection> {
     ensure!(
         matches!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-            1..=3
+            1..=4
         ),
         "지원하지 않는 백업 DB 버전입니다"
     );
@@ -176,26 +178,58 @@ fn check_contract_assets(db: &Connection, root: &Path, destination: Option<&Path
 
 fn copy_workspaces(root: &Path, destination: &Path) -> Result<Value> {
     let mut files = Vec::new();
-    let directory = root.join("workspaces");
-    if !directory.exists() {
-        return Ok(json!(files));
-    }
-    for name in crate::verifier::package_files(&directory)? {
-        let relative = format!("workspaces/{name}");
-        let source = crate::verifier::relative_file(root, &relative)?;
-        let digest = crate::verifier::hash_file(&source)?;
-        let target = destination.join(&relative);
-        fs::create_dir_all(target.parent().context("Missing workspace parent")?)?;
-        fs::copy(&source, &target)?;
-        sync_file(&target)?;
+    let target_root = destination.canonicalize()?;
+    for name in MANAGED_FILES {
+        let directory = root.join(name);
+        match directory.symlink_metadata() {
+            Ok(meta) => ensure!(
+                meta.is_dir() && !notes::is_link(&meta),
+                "작업 폴더가 아니거나 링크된 위치입니다: {name}"
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        }
+        // Never descend through a junction, or into a backup being created here.
         ensure!(
-            crate::verifier::hash_file(&target)? == digest
-                && crate::verifier::hash_file(&source)? == digest,
-            "Workspace changed during backup"
+            !target_root.starts_with(directory.canonicalize()?),
+            "문서 및 작업 파일 폴더 안에 백업을 저장할 수 없습니다."
         );
-        files.push(json!({"path":relative,"digest":digest}));
+        for entry in walkdir::WalkDir::new(&directory).follow_root_links(false) {
+            let entry = entry?;
+            let metadata = entry.path().symlink_metadata()?;
+            ensure!(
+                !notes::is_link(&metadata),
+                "링크된 폴더 또는 파일은 백업할 수 없습니다: {}",
+                entry.path().display()
+            );
+            if metadata.is_dir() {
+                continue;
+            }
+            ensure!(metadata.is_file(), "지원하지 않는 작업 파일입니다.");
+            let relative = entry
+                .path()
+                .strip_prefix(root)?
+                .to_str()
+                .context("UTF-8 작업 파일 경로가 필요합니다.")?;
+            #[cfg(windows)]
+            let portable = relative.replace('\\', "/");
+            #[cfg(windows)]
+            let relative = portable.as_str();
+            let source = crate::verifier::relative_file(root, relative)?;
+            let digest = crate::verifier::hash_file(&source)?;
+            let target = destination.join(relative);
+            fs::create_dir_all(target.parent().context("Missing workspace parent")?)?;
+            fs::copy(&source, &target)?;
+            sync_file(&target)?;
+            ensure!(
+                crate::verifier::hash_file(&target)? == digest
+                    && crate::verifier::hash_file(&source)? == digest,
+                "Workspace changed during backup"
+            );
+            files.push(json!({"path":relative,"digest":digest}));
+        }
     }
-    Ok(json!(files))
+    Ok(Value::Array(files))
 }
 
 fn check_workspaces(root: &Path, manifest: &Value, destination: Option<&Path>) -> Result<()> {
@@ -203,7 +237,9 @@ fn check_workspaces(root: &Path, manifest: &Value, destination: Option<&Path>) -
         for item in files {
             let relative = item["path"].as_str().context("Missing workspace path")?;
             ensure!(
-                relative.starts_with("workspaces/"),
+                relative
+                    .split_once('/')
+                    .is_some_and(|(dir, _)| MANAGED_FILES.contains(&dir)),
                 "Invalid workspace backup path"
             );
             let source = crate::verifier::relative_file(root, relative)?;
@@ -222,10 +258,10 @@ fn check_workspaces(root: &Path, manifest: &Value, destination: Option<&Path>) -
     Ok(())
 }
 
-fn validate(root: &Path) -> Result<()> {
+fn validate(root: &Path) -> Result<Value> {
     let manifest: Value = serde_json::from_slice(&assets::read_bounded(
         &root.join("backup.json"),
-        1024 * 1024,
+        MANIFEST_LIMIT,
     )?)?;
     ensure!(manifest["format"] == 1, "지원하지 않는 백업 형식입니다");
     let database = checked_file(root, DATABASE)?;
@@ -233,8 +269,16 @@ fn validate(root: &Path) -> Result<()> {
         manifest["database_sha256"].as_str() == Some(png_hash(&database)?.as_str()),
         "백업 DB 체크섬이 일치하지 않습니다"
     );
-    check_assets(&open_snapshot(root)?, root, None)?;
-    check_workspaces(root, &manifest, None)
+    let db = open_snapshot(root)?;
+    check_assets(&db, root, None)?;
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? >= 4 {
+        ensure!(
+            manifest["workspace_files"].is_array(),
+            "백업 문서 목록이 없습니다."
+        );
+    }
+    check_workspaces(root, &manifest, None)?;
+    Ok(manifest)
 }
 
 fn pending_path(root: &Path) -> Result<PathBuf> {
@@ -246,6 +290,54 @@ fn pending_path(root: &Path) -> Result<PathBuf> {
 }
 
 impl Store {
+    /// Check the selected database without creating or migrating an unrelated SQLite file.
+    pub fn check_data_directory(root: &Path) -> Result<()> {
+        let db = Connection::open_with_flags(
+            checked_file(root, DATABASE)?,
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        ensure!(
+            (1..=4).contains(&db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?)
+                && db
+                    .prepare(
+                        "SELECT tasks.body, resources.source_key FROM tasks, resources LIMIT 0"
+                    )
+                    .is_ok(),
+            "Smoke Todo 업무 데이터가 아닙니다."
+        );
+        Ok(())
+    }
+
+    /// Import a closed installation without starting its background workers. The desktop
+    /// holds both directory locks until the verified copy has been published.
+    pub fn copy_closed_data(source: &Path, destination: &Path) -> Result<()> {
+        ensure!(
+            !pending_path(source)?.try_exists()?,
+            "기존 위치에서 예약된 복원을 먼저 완료하세요."
+        );
+        ensure!(!destination.try_exists()?, "대상에 이미 데이터가 있습니다.");
+        let staging = destination.with_file_name(format!(".import-{}", id()));
+        fs::create_dir(&staging)?;
+        let result = (|| {
+            fs::create_dir(staging.join("database"))?;
+            let db = open_snapshot(source)?;
+            db.backup(rusqlite::MAIN_DB, staging.join(DATABASE), None)?;
+            finish_snapshot(source, &staging)?;
+            fs::remove_file(staging.join("backup.json"))?;
+            for name in ["theme", "terminal-font"] {
+                if source.join(name).try_exists()? {
+                    fs::copy(checked_file(source, name)?, staging.join(name))?;
+                }
+            }
+            fs::rename(&staging, destination)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_dir_all(staging);
+        }
+        result
+    }
+
     /// A portable directory containing a consistent SQLite snapshot and referenced originals.
     pub fn create_backup(&self, directory: &Path) -> Result<PathBuf> {
         let _workspace_guard = self
@@ -265,20 +357,7 @@ impl Store {
             drop(db);
             // Originals are immutable: copy only references from the snapshot, without
             // keeping the live database locked during potentially long file copies.
-            check_assets(&open_snapshot(&staging)?, &self.root, Some(&staging))?;
-            let workspace_files = copy_workspaces(&self.root, &staging)?;
-            let manifest = json!({
-                "format":1, "created_at":now(),
-                "database_sha256":png_hash(&staging.join(DATABASE))?,
-                "workspace_files":workspace_files,
-            });
-            fs::write(
-                staging.join("backup.json"),
-                serde_json::to_vec_pretty(&manifest)?,
-            )?;
-            sync_file(&staging.join("backup.json"))?;
-            sync_file(&staging.join(DATABASE))?;
-            validate(&staging)?;
+            finish_snapshot(&self.root, &staging)?;
             fs::rename(&staging, &destination)?;
             Ok(destination)
         })();
@@ -290,7 +369,7 @@ impl Store {
 
     /// Stage a verified copy. The live database is only replaced before opening it on restart.
     pub fn prepare_restore(&self, backup: &Path) -> Result<()> {
-        validate(backup)?;
+        let manifest = validate(backup)?;
         let pending = pending_path(&self.root)?;
         ensure!(
             !pending.exists(),
@@ -303,7 +382,6 @@ impl Store {
             fs::copy(backup.join(DATABASE), staging.join(DATABASE))?;
             fs::copy(backup.join("backup.json"), staging.join("backup.json"))?;
             check_assets(&open_snapshot(&staging)?, backup, Some(&staging))?;
-            let manifest = crate::verifier::read_json(&backup.join("backup.json"))?;
             check_workspaces(backup, &manifest, Some(&staging))?;
             validate(&staging)?;
             sync_file(&staging.join(DATABASE))?;
@@ -316,6 +394,23 @@ impl Store {
         }
         result
     }
+}
+
+fn finish_snapshot(source: &Path, staging: &Path) -> Result<()> {
+    check_assets(&open_snapshot(staging)?, source, Some(staging))?;
+    let workspace_files = copy_workspaces(source, staging)?;
+    let manifest = json!({
+        "format":1, "created_at":now(),
+        "database_sha256":png_hash(&staging.join(DATABASE))?,
+        "workspace_files":workspace_files,
+    });
+    fs::write(
+        staging.join("backup.json"),
+        serde_json::to_vec_pretty(&manifest)?,
+    )?;
+    sync_file(&staging.join("backup.json"))?;
+    sync_file(&staging.join(DATABASE))?;
+    validate(staging).map(|_| ())
 }
 
 pub(crate) fn apply_pending(root: &Path) -> Result<()> {

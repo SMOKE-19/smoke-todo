@@ -138,7 +138,7 @@ pub fn relative_file(root: &Path, relative: &str) -> Result<PathBuf> {
     for part in Path::new(relative).components() {
         cursor.push(part);
         ensure!(
-            !fs::symlink_metadata(&cursor)?.file_type().is_symlink(),
+            !crate::notes::is_link(&fs::symlink_metadata(&cursor)?),
             "Symlinks are not supported"
         );
     }
@@ -282,10 +282,10 @@ fn drain(mut input: impl Read, overflow: &AtomicBool) -> Vec<u8> {
 }
 
 #[cfg(windows)]
-struct ProcessTree(windows_sys::Win32::Foundation::HANDLE);
+pub(crate) struct ProcessTree(windows_sys::Win32::Foundation::HANDLE);
 #[cfg(windows)]
 impl ProcessTree {
-    fn attach(child: &std::process::Child) -> Result<Self> {
+    pub(crate) fn attach(child: &std::process::Child) -> Result<Self> {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::System::JobObjects::*;
         unsafe {
@@ -305,7 +305,7 @@ impl ProcessTree {
             );
             ensure!(
                 AssignProcessToJobObject(handle, child.as_raw_handle() as _) != 0,
-                "Cannot assign verifier process job"
+                "Cannot assign process job"
             );
             Ok(tree)
         }

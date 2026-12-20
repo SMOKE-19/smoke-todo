@@ -10,6 +10,7 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Profile {
     OpenCode,
+    Omp,
     #[cfg(windows)]
     Wsl,
     #[cfg(windows)]
@@ -32,6 +33,7 @@ impl Profile {
 
     pub const ALL: &'static [Self] = &[
         Self::OpenCode,
+        Self::Omp,
         #[cfg(windows)]
         Self::Wsl,
         Self::LOCAL,
@@ -46,12 +48,13 @@ impl Profile {
             #[cfg(unix)]
             Self::Shell => "Shell",
             Self::OpenCode => "OpenCode",
+            Self::Omp => "omp",
         }
     }
 
     pub fn prepare(self, store: &Store) -> Result<Launch> {
         // Keep a normal drive-letter path for PowerShell and wsl.exe --cd.
-        let root = std::path::absolute(store.root())?;
+        let root = std::path::absolute(crate::vault::root(store))?;
         #[cfg(windows)]
         let system = std::path::PathBuf::from(
             std::env::var_os("SystemRoot").ok_or_else(|| anyhow::anyhow!("SystemRoot 없음"))?,
@@ -87,6 +90,20 @@ impl Profile {
             #[cfg(unix)]
             Self::Shell => {
                 CommandBuilder::new(std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into()))
+            }
+            Self::Omp => {
+                let settings = smoke_todo_core::omp::Settings::load(&crate::omp_settings::root()?)?;
+                let launch = settings.terminal(&root)?;
+                runtime = launch.runtime;
+                let cli = launch.command;
+                let mut cmd = CommandBuilder::new(cli.get_program());
+                cmd.args(cli.get_args());
+                for (name, value) in cli.get_envs() {
+                    if let Some(value) = value {
+                        cmd.env(name, value);
+                    }
+                }
+                cmd
             }
             Self::OpenCode => {
                 let settings = store.settings()?;
@@ -127,7 +144,7 @@ impl Profile {
         cmd.cwd(&root);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
-        cmd.env("SMOKE_TODO_DATA", &root);
+        cmd.env("SMOKE_TODO_DATA", std::path::absolute(store.root())?);
         Ok(Launch {
             command: cmd,
             runtime,

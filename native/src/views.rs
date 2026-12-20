@@ -62,7 +62,17 @@ impl Console {
             Page::Contract(id)=>return self.contract_view(id,data,cx),
             Page::Spec{task,..}=>return pane.child(self.link("명세 및 검증",Page::Contract(task.clone()),cx))
                 .child(serde_yaml_ng::to_string(data).unwrap_or_default()),
-            Page::Excel{task,id,version,full}=>return self.excel_view(task,id,version,*full,cx),
+            Page::Excel{task,id,version,full}=>return self.excel_view(task,id,version,*full,cx).child(self.resource_notes(cx)),
+            Page::Notes(_)=>return self.notes_view(cx),
+            Page::Note(path)=>{
+                let editor = if path.ends_with(".excalidraw") {
+                    pane.child(toolbar().child(self.link("문서 목록",Page::Notes(String::new()),cx)).child(path.clone()))
+                        .child(self.whiteboard_view(cx))
+                } else {
+                    self.note_view(cx)
+                };
+                return editor.child(self.note_links(cx));
+            }
             Page::Settings=>return self.settings_view(cx),
             Page::Palette=>{
                 return pane.child(Input::new(&self.search)).child(self.button("통합 검색",cx,|s,w,c|s.go(Page::Search{scope:"search",text:s.search.read(c).value().into()},w,c)).primary()).child(self.link(self.keys.hint("업무 추가","todo"),Page::Compose(None),cx))
@@ -119,6 +129,7 @@ impl Console {
                 }
                 if let Some(image)=&self.image{pane=pane.child(img(image.clone()).max_w_full().max_h(px(420.)));}
                 return pane.child(text(data,"title").to_owned()).child(text(data,"description").to_owned())
+                    .child(self.resource_notes(cx))
                     .child(self.edit("업무 ID로 연결","link",json!({"resource":id}),"task",&json!(""),cx));
             }
             Page::Document(path)=>{
@@ -134,6 +145,7 @@ impl Console {
         for row in rows(data).take(PAGE) {
             let id = text(row, "id").to_owned();
             let page = match (text(row, "source"), &self.page) {
+                ("NOTE", _) => Page::Note(id.clone()),
                 ("VAULT", _) => Page::Document(id.clone()),
                 ("RAG", _) => Page::Mail(text(row, "source_key").to_owned()),
                 ("RESOURCE", _) | (_, Page::Captures) => Page::Resource(id.clone()),
@@ -299,11 +311,7 @@ impl Console {
             }
         }
         for resource in rows(&self.data.resources).filter(|r| r["source_type"] != "EXCEL") {
-            pane = pane.child(self.link(
-                text(resource, "title"),
-                Page::Resource(text(resource, "id").into()),
-                cx,
-            ));
+            pane = pane.child(self.link(text(resource, "title"), Self::linked_page(resource), cx));
         }
         if rows(&self.data.resources).next().is_none() {
             pane = pane.child(muted("연결한 자료가 없습니다.", cx));
@@ -404,6 +412,7 @@ impl Console {
                 {
                     pane = pane.child(self.paste_button(id, None, cx));
                 }
+                pane = pane.child(self.task_note_picker(cx));
                 for resource in rows(data) {
                     let rid = text(resource, "id");
                     let page = if resource["source_type"] == "EXCEL" {
@@ -414,7 +423,7 @@ impl Console {
                             full: false,
                         }
                     } else {
-                        Page::Resource(rid.into())
+                        Self::linked_page(resource)
                     };
                     pane = pane.child(
                         toolbar()
@@ -1019,12 +1028,15 @@ impl Console {
         }
         stack().gap_4()
             .child(self.theme_options(cx))
+            .child(self.vault_options(cx))
+            .child(self.external_vault_options(cx))
+            .child(self.omp_options(cx))
             .child(self.oc_view(cx))
             .child(self.search_model_options(cx))
             .child(self.capture_options(&self.data.data, cx))
             .child(self.shortcuts_view(cx))
             .child(panel(cx).child(section("백업 및 복원"))
-                .child(muted("업무 DB와 첨부 파일을 지정한 폴더에 저장합니다. 복원은 앱을 완전히 종료한 뒤 다시 열면 적용됩니다.",cx))
+                .child(muted("업무 DB, 첨부, 문서·보드와 문서 이력을 포함합니다. 외부 Vault 및 내보낸 PNG는 별도입니다. 복원은 앱을 완전히 종료한 뒤 다시 열면 적용됩니다.",cx))
                 .child(actions))
             .child(toolbar().child(advanced))
     }

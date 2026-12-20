@@ -31,6 +31,8 @@ pub enum Page {
     Task(String),
     Resource(String),
     Document(String),
+    Notes(String),
+    Note(String),
     Mail(String),
     Excel {
         task: Option<String>,
@@ -118,7 +120,10 @@ impl Page {
             Self::Board(_) => "업무 보드",
             Self::Calendar(_) => "캘린더",
             Self::Projects => "프로젝트",
-            Self::Search { scope: "vault", .. } => "Vault",
+            Self::Search { scope: "vault", .. } => "외부 Vault",
+            Self::Notes(_) => "문서 · 보드",
+            Self::Note(path) if path.ends_with(".excalidraw") => "화이트보드",
+            Self::Note(_) => "Markdown 문서",
             Self::Search { .. } => "통합 검색",
             Self::Captures => "캡처함",
             Self::Graph => "관계 그래프",
@@ -257,6 +262,7 @@ impl Page {
                 result.task.clone()
             }
             Self::Resource(id) => {
+                result.resources = store.query("resource_notes", json!({"id":id}))?;
                 let resource = query("resource", json!({"id":id}))?;
                 if resource["resource_type"] == "IMAGE" {
                     result.image = Some(store.asset(id, true)?);
@@ -271,11 +277,38 @@ impl Page {
                 }
                 resource
             }
+            Self::Notes(q) => json!(store.notes(q)?),
+            Self::Note(path) => {
+                let mut links = store.query("note_links", json!({"path":path}))?;
+                let body = store.note(path)?;
+                if path.ends_with(".md") {
+                    for capture in
+                        rows(&links["resources"]).filter(|r| r["resource_type"] == "IMAGE")
+                    {
+                        let id = text(capture, "id");
+                        if let Ok(bytes) = store.asset(id, true) {
+                            let image =
+                                gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, bytes);
+                            result.inline_tables.push((
+                                id.into(),
+                                Some(std::sync::Arc::new(image)),
+                                text(capture, "title").into(),
+                            ));
+                        }
+                    }
+                }
+                links["path"] = json!(path);
+                links["text"] = Value::String(body);
+                links["versions"] = json!(store.note_versions(path)?);
+                links["backlinks"] = json!(store.backlinks(path)?);
+                links
+            }
             Self::Document(path) => query("document", json!({"path":path}))?,
             Self::Mail(id) => query("rag_document", json!({"id":id}))?,
             Self::Excel {
                 id, version, full, ..
             } => {
+                result.resources = store.query("resource_notes", json!({"id":id}))?;
                 let detail = query("excel_detail", json!({"id":id,"version":version}))?;
                 if detail["has_image"] == true {
                     let selected = detail["version_id"].as_str();

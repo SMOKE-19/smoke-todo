@@ -3,6 +3,9 @@ name = "smoke-todo-gpui"
 version = "0.2.5"
 edition = "2024"
 
+[features]
+ux-probe = []
+
 [dependencies]
 anyhow = "1"
 async-channel = "2"

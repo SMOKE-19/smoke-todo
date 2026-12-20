@@ -57,6 +57,8 @@ impl Typeface {
 
 #[derive(Default)]
 pub(super) struct Dock {
+    pub(super) omp: Option<omp_settings::Editor>,
+    pub(super) prefer_omp: bool,
     face: Typeface,
     tabs: Vec<(Profile, Entity<Session>)>,
     active: Option<Profile>,
@@ -76,12 +78,22 @@ impl Dock {
         };
         Self {
             face,
+            prefer_omp: omp_settings::root()
+                .and_then(|dir| smoke_todo_core::omp::Settings::load(&dir))
+                .is_ok_and(|cfg| cfg.prefer_omp),
             ..Self::default()
         }
     }
 
     fn preferred(&self) -> Option<Profile> {
+        if self.prefer_omp && self.launchers.get(&Profile::Omp)?.is_ok() {
+            return Some(Profile::Omp);
+        }
         for &profile in Profile::ALL {
+            // Interactive omp can load project tools. Only open it by explicit choice.
+            if profile == Profile::Omp {
+                continue;
+            }
             // A pending higher-priority probe must not lose to a faster shell.
             if self.launchers.get(&profile)?.is_ok() {
                 return Some(profile);
@@ -95,6 +107,10 @@ impl Dock {
             .iter()
             .find(|(p, _)| Some(*p) == self.active)
             .map(|(_, tab)| tab)
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.visible
     }
 
     pub fn focused(&self, w: &Window, cx: &App) -> bool {
@@ -172,6 +188,9 @@ impl Console {
             self.terminal.visible = false;
             self.focus.focus(w, cx);
         } else {
+            if self.assistant.visible {
+                self.toggle_assistant(w, cx);
+            }
             self.keys.recording = None;
             self.terminal.visible = true;
             if let Some(tab) = self.terminal.current() {
@@ -259,6 +278,8 @@ impl Console {
                     "실행 환경 확인 중…"
                 } else if profile == Profile::OpenCode {
                     "설정에서 OpenCode 실행 파일 경로를 확인하세요."
+                } else if profile == Profile::Omp {
+                    "설정에서 omp 실행 환경과 설치 경로를 확인하세요."
                 } else {
                     "셸을 시작할 수 없습니다. 설치 및 실행 환경을 확인하세요."
                 };
@@ -328,7 +349,7 @@ impl Console {
             .child(
                 self.button("경로 복사", cx, |s, _, c| {
                     c.write_to_clipboard(ClipboardItem::new_string(
-                        s.store.root().to_string_lossy().into_owned(),
+                        vault::root(&s.store).to_string_lossy().into_owned(),
                     ));
                     Ok(())
                 })
@@ -604,9 +625,18 @@ mod tests {
         let store = Store::open(root.clone()).unwrap();
         let local = Profile::LOCAL.prepare(&store).unwrap();
         let mut dock = Dock::default();
+        dock.launchers.insert(Profile::Omp, Ok(local.clone()));
         dock.launchers.insert(Profile::LOCAL, Ok(local.clone()));
         assert_eq!(dock.preferred(), None);
         dock.launchers.insert(Profile::OpenCode, Ok(local.clone()));
+        assert_eq!(dock.preferred(), Some(Profile::OpenCode));
+        dock.prefer_omp = true;
+        dock.launchers.remove(&Profile::Omp);
+        assert_eq!(dock.preferred(), None);
+        dock.launchers.insert(Profile::Omp, Ok(local.clone()));
+        assert_eq!(dock.preferred(), Some(Profile::Omp));
+        dock.launchers
+            .insert(Profile::Omp, Err(anyhow::anyhow!("missing omp")));
         assert_eq!(dock.preferred(), Some(Profile::OpenCode));
         dock.launchers
             .insert(Profile::OpenCode, Err(anyhow::anyhow!("missing CLI")));

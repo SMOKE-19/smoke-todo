@@ -234,6 +234,13 @@ pub enum Command {
         text: String,
         task: Option<String>,
     },
+    LinkDocument {
+        path: String,
+        task: Option<String>,
+        resource: Option<String>,
+        #[serde(default)]
+        remove: bool,
+    },
     SaveExternal {
         source: String,
         source_key: String,

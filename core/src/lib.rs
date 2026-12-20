@@ -5,6 +5,8 @@ mod commands;
 mod contracts;
 pub mod excel;
 mod model;
+pub mod notes;
+pub mod omp;
 pub mod opencode;
 mod queries;
 pub mod verifier;
@@ -66,7 +68,7 @@ impl Store {
         )?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         ensure!(
-            version <= 3,
+            version <= 4,
             "This database requires a newer version of Smoke Todo"
         );
         if version == 0 {
@@ -93,6 +95,18 @@ impl Store {
         if version < 3 {
             let tx = db.unchecked_transaction()?;
             tx.execute_batch(include_str!("excel.sql"))?;
+            tx.commit()?;
+        }
+        if version < 4 {
+            let tx = db.unchecked_transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE note_attachments (
+                    path TEXT NOT NULL, resource_id TEXT NOT NULL REFERENCES resources(id) ON DELETE CASCADE,
+                    PRIMARY KEY(path,resource_id)
+                );
+                CREATE INDEX attachments_resource ON note_attachments(resource_id);
+                PRAGMA user_version=4;",
+            )?;
             tx.commit()?;
         }
         // Never silently repeat a verifier with possible external side effects after a crash.

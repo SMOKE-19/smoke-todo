@@ -6,6 +6,10 @@ MIT License
 
 Copyright (c) 2026 SMOKE-19
 
+Quiet — Markdown history comparison adapted from crates/core/src/diff.rs
+https://github.com/s1dashu/quiet-md/blob/11f244a66ff71af4cf2759b161091f2d9e2653cb/crates/core/src/diff.rs
+Copyright (c) 2026 s1dashu (MIT)
+
 Terminal components under the same MIT license:
 portable-pty: Copyright (c) 2018 Wez Furlong
 vt100: Copyright (c) 2016 Jesse Luehrs

@@ -11,6 +11,7 @@ pub(super) struct Workbench {
     pub column_scroll: ScrollHandle,
     pub show_closed: bool,
     pub compact: bool,
+    pub overlay_ai: bool,
     pub narrow_board: bool,
     pub more: bool,
     pub properties_open: bool,
@@ -127,7 +128,7 @@ pub fn display(value: &str) -> &str {
     }
 }
 
-pub fn panel(cx: &Cx) -> Div {
+pub fn panel(cx: &App) -> Div {
     stack()
         .bg(cx.theme().secondary)
         .border_1()
@@ -135,7 +136,7 @@ pub fn panel(cx: &Cx) -> Div {
         .rounded(px(7.))
         .p_3()
 }
-pub fn muted(label: impl Into<String>, cx: &Cx) -> Div {
+pub fn muted(label: impl Into<String>, cx: &App) -> Div {
     div()
         .text_size(px(12.))
         .text_color(cx.theme().muted_foreground)
@@ -300,6 +301,13 @@ impl Console {
         }
         list = list
             .child(group("KNOWLEDGE"))
+            .child(self.nav_row(
+                Page::Notes(String::new()),
+                IconName::FileText,
+                "문서 · 보드".into(),
+                matches!(self.page, Page::Notes(_) | Page::Note(_)),
+                cx,
+            ))
             .child(row(
                 Page::Search {
                     scope: "vault",
@@ -348,6 +356,11 @@ impl Console {
     }
     pub(super) fn layout(&self, label: Div, cx: &Cx) -> Div {
         let t = cx.theme();
+        let name = vault::root(&self.store)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| *s != "dev.smoke.todo")
+            .unwrap_or("개인 작업 공간");
         let mut bar = toolbar()
             .flex_nowrap()
             .h(px(44.))
@@ -355,15 +368,33 @@ impl Console {
             .px_4()
             .border_b_1()
             .border_color(t.border)
-            .child(muted("개인 작업 공간    /", cx));
+            .child(muted(name, cx).max_w(px(200.)).truncate())
+            .child(muted("/", cx));
         if self.page.task_id().is_some() || matches!(self.page, Page::Excel { .. }) {
             bar = bar
                 .child(self.link("업무 보드", self.board_page(), cx).ghost())
                 .child(muted("/", cx));
         }
         let crumb = div().child(self.page.title());
+        #[cfg(feature = "ux-probe")]
+        let crumb = if self.page.task_id().is_some() {
+            ux_probe::label(crumb, self.page.title())
+        } else {
+            crumb
+        };
         bar = bar
             .child(div().flex_1().min_w_0().flex().child(crumb.truncate()))
+            .child(
+                self.button("AI · omp", cx, |s, w, c| {
+                    if s.terminal.is_visible() {
+                        s.toggle_terminal(w, c);
+                    }
+                    s.toggle_assistant(w, c);
+                    Ok(())
+                })
+                .ghost()
+                .icon(IconName::PanelRight),
+            )
             .child(
                 self.button(">_  터미널", cx, |s, w, c| {
                     s.toggle_terminal(w, c);
@@ -477,6 +508,18 @@ impl Console {
             }
             body = body.child(side.child(info));
         }
+        if self.assistant.visible {
+            let mut side = self
+                .assistant_panel(cx)
+                .flex_shrink_0()
+                .h_full()
+                .max_w_full()
+                .occlude();
+            if self.ui.overlay_ai {
+                side = side.absolute().right_0().top_0();
+            }
+            body = body.child(side);
+        }
         if self.ui.notice_open && !self.notice.is_empty() {
             body = body.child(
                 div()
@@ -500,6 +543,8 @@ impl Console {
             );
         }
         let root = div();
+        #[cfg(feature = "ux-probe")]
+        let root = ux_probe::watch(root, "panels");
         root.size_full()
             .flex()
             .text_size(px(14.))

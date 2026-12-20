@@ -59,14 +59,53 @@ impl Store {
                 json!({ "text": background::read_document(&settings, text(&args, "path")?)? }),
             );
         }
-        let guard = self.db()?;
-        let db = &*guard;
         let limit = args["limit"].as_i64().unwrap_or(50).clamp(1, 200);
         let offset = args["offset"]
             .as_i64()
             .unwrap_or(0)
             .clamp(0, i32::MAX.into());
+        let q = args["q"].as_str().unwrap_or("");
+        if name == "search" && !q.trim().is_empty() {
+            let notes = self.notes(q)?;
+            let skipped = notes.len() as i64;
+            let mut hits: Vec<_> = notes
+                .into_iter()
+                .skip(offset as usize)
+                .take(limit as usize)
+                .map(|path| json!({"source":"NOTE","id":path,"title":path}))
+                .collect();
+            let remaining = limit - hits.len() as i64;
+            if remaining > 0
+                && let Value::Array(mut rest) =
+                    search(&*self.db()?, q, false, remaining, (offset - skipped).max(0))?
+            {
+                hits.append(&mut rest);
+            }
+            return Ok(Value::Array(hits));
+        }
+        let guard = self.db()?;
+        let db = &*guard;
         match name {
+            "note_links" => {
+                let path = text(&args,"path")?;
+                Ok(json!({
+                    "tasks":collect(db,"SELECT json_object('id',t.id,'title',t.body->>'title')
+                        FROM resources r JOIN context_links c ON c.resource_id=r.id JOIN tasks t ON t.id=c.task_id
+                        WHERE r.source_type='NOTE' AND r.source_key=?1 ORDER BY c.linked_at DESC,t.id",
+                        &[&path], |r| parse(r,0))?,
+                    "resources":collect(db,"SELECT json_object('id',r.id,'title',r.body->>'title',
+                        'source_type',r.source_type,'resource_type',r.body->>'resource_type')
+                        FROM note_attachments a JOIN resources r ON r.id=a.resource_id WHERE a.path=?1 ORDER BY a.rowid DESC",
+                        &[&path], |r| parse(r,0))?
+                }))
+            }
+            "resource_notes" => collect(db,"SELECT path FROM note_attachments WHERE resource_id=?1 ORDER BY path",
+                &[&text(&args,"id")?],|r| Ok(Value::String(r.get(0)?))),
+            "note_targets" => collect(db,"SELECT json_object('kind','task','id',id,'title',body->>'title') AS item,
+                    body->>'updated_at' AS stamp FROM tasks WHERE status<>'ARCHIVED' AND (instr(lower(body->>'title'),lower(?1)) OR id=?1)
+                UNION ALL SELECT json_object('kind',source_type,'id',id,'title',body->>'title'),body->>'created_at'
+                    FROM resources WHERE source_type IN ('CAPTURE','EXCEL') AND (instr(lower(body->>'title'),lower(?1)) OR id=?1)
+                ORDER BY stamp DESC,item LIMIT ?2 OFFSET ?3", &[&q,&limit,&offset], |r| parse(r,0)),
             "task_children" => collect(db, "SELECT json_object('id',t.id,'title',json_extract(t.body,'$.title'),
                 'status',t.status,'parent_id',t.parent_id,'lifecycle',coalesce(json_extract(t.body,'$.lifecycle'),'finite'),
                 'children',(SELECT count(*) FROM tasks c WHERE c.parent_id=t.id AND c.status<>'ARCHIVED'))

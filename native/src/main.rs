@@ -1,11 +1,15 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod assistant;
 mod capture;
 mod detail;
 mod forest;
 #[cfg(windows)]
 mod native;
+mod note_links;
+mod notes;
 mod oc;
+mod omp_settings;
 mod planning;
 #[cfg(windows)]
 mod region;
@@ -13,7 +17,11 @@ mod region;
 mod shell;
 mod shortcuts;
 mod terminal;
+#[cfg(feature = "ux-probe")]
+mod ux_probe;
+mod vault;
 mod views;
+mod whiteboard;
 mod workspace;
 
 use anyhow::{Result, ensure};
@@ -47,6 +55,7 @@ struct Form {
 }
 
 struct Console {
+    choose_on_start: bool,
     focus: FocusHandle,
     ui: forest::Workbench,
     button_index: std::cell::Cell<usize>,
@@ -77,6 +86,11 @@ struct Console {
     duplicates: Value,
     oc: oc::Search,
     terminal: terminal::Dock,
+    assistant: assistant::Assistant,
+    notes: notes::Notebook,
+    whiteboard: whiteboard::Board,
+    note_pending: bool,
+    link_query: Entity<InputState>,
     keys: shortcuts::Bindings,
     detected_oc: Option<String>,
     #[cfg(windows)]
@@ -105,6 +119,7 @@ impl Console {
         let settings = store.settings().unwrap_or_default();
         let terminal = terminal::Dock::new(&store);
         let mut view = Self {
+            choose_on_start: false,
             focus: cx.focus_handle(),
             ui: Default::default(),
             button_index: Default::default(),
@@ -146,11 +161,32 @@ impl Console {
             duplicates: Value::Null,
             oc: oc::Search::new(&settings),
             terminal,
+            assistant: assistant::Assistant::new(window, cx),
+            notes: notes::Notebook::new(window, cx),
+            whiteboard: whiteboard::Board::new(window, cx),
+            note_pending: false,
+            link_query: cx
+                .new(|c| InputState::new(window, c).placeholder("검색어 · 비워 두면 전체 목록")),
             keys: shortcuts::Bindings::new(settings.shortcuts),
             detected_oc: None,
             #[cfg(windows)]
             shell: None,
         };
+        cx.subscribe(
+            &view.link_query,
+            |s, _, e: &gpui_kit::component::input::InputEvent, c| {
+                use gpui_kit::component::input::InputEvent;
+                match e {
+                    InputEvent::Change if s.ui.picks.is_object() => {
+                        s.ui.picks = Value::Null;
+                        c.notify();
+                    }
+                    InputEvent::PressEnter { .. } if !s.saving => s.find_targets(0, c),
+                    _ => {}
+                }
+            },
+        )
+        .detach();
         cx.observe(&view.title, |s, _, c| s.invalidate_search(c))
             .detach();
         cx.observe(&view.contents, |s, _, c| s.invalidate_search(c))
@@ -324,6 +360,8 @@ impl Console {
     }
 
     fn reload(&mut self, cx: &mut Cx) {
+        self.assistant.page_changed();
+        self.note_pending = false;
         self.generation += 1;
         let ticket = self.generation;
         let (page, store, offset) = (self.page.clone(), self.store.clone(), self.offset);
@@ -348,6 +386,7 @@ impl Console {
                             .take()
                             .map(|bytes| Arc::new(Image::from_bytes(ImageFormat::Png, bytes)));
                         s.data = data;
+                        s.note_pending = matches!(s.page, Page::Note(_));
                     }
                     Err(e) => {
                         s.ui.failed = true;
@@ -382,6 +421,8 @@ impl Console {
                     Ok(result) => {
                         s.form = None;
                         s.ui.more = false;
+                        s.note_submitted(&result, w, c);
+                        s.board_submitted(&result);
                         if let Some(id) = result["return_to_task"].as_str() {
                             s.page = Page::Task(id.into());
                             s.offset = 0;
@@ -752,6 +793,8 @@ impl Console {
                 },
             ));
         }
+        #[cfg(feature = "ux-probe")]
+        let pane = ux_probe::watch(pane, "editor");
         pane
     }
 }
@@ -787,14 +830,32 @@ impl Console {
 impl Render for Console {
     fn render(&mut self, w: &mut Window, cx: &mut Cx) -> impl IntoElement {
         self.button_index.set(0);
+        if std::mem::take(&mut self.note_pending)
+            && let Page::Note(path) = &self.page
+        {
+            if path.ends_with(".excalidraw") {
+                self.board_loaded(w, cx);
+            } else {
+                self.note_loaded(w, cx);
+            }
+        }
         let width = w.viewport_size().width;
-        let available = width - self.terminal.reserve(width);
+        self.ui.overlay_ai = width < px(1040.);
+        let available = width
+            - self.terminal.reserve(width)
+            - if self.assistant.visible && !self.ui.overlay_ai {
+                px(350.)
+            } else {
+                px(0.)
+            };
         self.ui.compact = available < px(1100.);
         self.ui.narrow_board = available < px(1260.);
         let label = div()
             .text_size(px(23.))
             .font_weight(FontWeight::BOLD)
             .child(self.page.title());
+        #[cfg(feature = "ux-probe")]
+        let label = ux_probe::label(label, self.page.title());
         self.layout(label, cx)
             .children(self.terminal_panel(width, cx))
             .id("workbench")
@@ -815,6 +876,28 @@ impl Render for Console {
                     return;
                 }
                 if s.saving {
+                    return;
+                }
+                if mods.control
+                    && !mods.shift
+                    && !mods.alt
+                    && e.keystroke.key == "s"
+                    && let Page::Note(path) = &s.page
+                    && !s.loading
+                    && !s.ui.failed
+                    && s.form.is_none()
+                {
+                    let result = if path.ends_with(".excalidraw") {
+                        s.save_whiteboard(w, c)
+                    } else {
+                        s.save_note_editor(w, c)
+                    };
+                    if let Err(error) = result {
+                        s.notice = error.to_string();
+                        c.notify();
+                    }
+                    c.stop_propagation();
+                    w.prevent_default();
                     return;
                 }
                 if s.keys.recording.is_some() {
@@ -876,6 +959,12 @@ impl Render for Console {
 }
 
 fn main() -> Result<()> {
+    #[cfg(not(feature = "ux-probe"))]
+    if std::env::args().any(|a| a == "--ux-probe") {
+        anyhow::bail!("Build with --features ux-probe to run the UX driver");
+    }
+    #[cfg(feature = "ux-probe")]
+    let probe = ux_probe::Request::read()?;
     #[cfg(windows)]
     let _instance = if std::env::var_os("SMOKE_TODO_DATA").is_none() {
         let Some(guard) = shell::instance_guard()? else {
@@ -886,99 +975,95 @@ fn main() -> Result<()> {
     } else {
         None
     };
-    let data = std::env::var_os("SMOKE_TODO_DATA")
-        .map(PathBuf::from)
-        .or_else(|| dirs::data_local_dir().map(|p| p.join("dev.smoke.todo/data")))
-        .ok_or_else(|| anyhow::anyhow!("로컬 데이터 폴더가 없습니다"))?;
-    std::fs::create_dir_all(&data)?;
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(data.with_extension("desktop.lock"))?;
-    if lock.try_lock().is_err() {
-        #[cfg(windows)]
-        shell::activate_existing();
-        return Ok(());
-    }
-    let (updates, events) = async_channel::bounded(1);
-    let store = Store::open_with_job_observer(data, move |_, _| {
-        let _ = updates.try_send(());
-    })?;
+    let startup = vault::Startup::read()?;
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx| {
             gpui_kit::init(cx);
             terminal::load_fonts(cx);
-            let light =
-                std::fs::read_to_string(store.root().join("theme")).is_ok_and(|s| s == "light");
-            forest::theme(
-                if light {
-                    ThemeMode::Light
-                } else {
-                    ThemeMode::Dark
-                },
-                None,
-                cx,
-            );
+            forest::theme(ThemeMode::Dark, None, cx);
             let bounds = Bounds::centered(None, size(px(1180.), px(780.)), cx);
+            #[cfg(feature = "ux-probe")]
+            let bounds = probe
+                .as_ref()
+                .map_or(bounds, |p| Bounds::centered(None, p.size, cx));
             let opts = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             };
             gpui_kit::open_window(opts, cx, move |w, c| {
                 w.set_window_title("Smoke Todo");
-                let console = c.new(|c| Console::new(store, w, c));
-                console.update(c, |_, ctx| {
-                    ctx.spawn(async move |weak, c| {
-                        while events.recv().await.is_ok() {
-                            if weak
-                                .update(c, |s, c| {
-                                    if !s.saving {
-                                        if s.form.is_none()
-                                            && matches!(
-                                                s.page,
-                                                Page::Contract(_) | Page::Run { .. } | Page::Queue
-                                            )
-                                        {
-                                            s.reload(c);
-                                        } else {
-                                            let store = s.store.clone();
-                                            let ticket = s.generation;
-                                            let count = c.background_executor().spawn(async move {
-                                                store.query("status", json!({}))
-                                            });
-                                            c.spawn(async move |weak, c| {
-                                                if let Ok(status) = count.await {
-                                                    let _ = weak.update(c, |s, c| {
-                                                        if s.generation == ticket {
-                                                            s.data.queued = status["queued"]
-                                                                .as_u64()
-                                                                .unwrap_or_default();
-                                                            c.notify();
-                                                        }
-                                                    });
-                                                }
-                                            })
-                                            .detach();
-                                        }
-                                    }
-                                })
-                                .is_err()
-                            {
-                                break;
-                            }
+                c.new(|cx| {
+                    vault::Launcher::new(startup, w, cx, move |store, events, w, c| {
+                        #[cfg(feature = "ux-probe")]
+                        if let Some(request) = &probe {
+                            request.seed(&store)?;
                         }
+                        if std::fs::read_to_string(store.root().join("theme"))
+                            .is_ok_and(|s| s == "light")
+                        {
+                            forest::theme(ThemeMode::Light, Some(w), c);
+                        }
+                        let console = c.new(|c| Console::new(store, w, c));
+                        #[cfg(feature = "ux-probe")]
+                        if let Some(request) = probe {
+                            request.start(console.clone(), w);
+                            return Ok(console);
+                        }
+                        observe_jobs(&console, events, c);
+                        #[cfg(windows)]
+                        shell::connect(&console, w, c);
+                        Ok(console)
                     })
-                    .detach();
-                });
-                #[cfg(windows)]
-                shell::connect(&console, w, c);
-                console
+                })
             })
             .detach_and_log_err(cx);
         });
-    drop(lock);
     Ok(())
+}
+
+fn observe_jobs(console: &Entity<Console>, events: async_channel::Receiver<()>, c: &mut App) {
+    console.update(c, |_, ctx| {
+        ctx.spawn(async move |weak, c| {
+            while events.recv().await.is_ok() {
+                if weak
+                    .update(c, |s, c| {
+                        if !s.saving {
+                            if s.form.is_none()
+                                && matches!(
+                                    s.page,
+                                    Page::Contract(_) | Page::Run { .. } | Page::Queue
+                                )
+                            {
+                                s.reload(c);
+                            } else {
+                                let store = s.store.clone();
+                                let ticket = s.generation;
+                                let count = c
+                                    .background_executor()
+                                    .spawn(async move { store.query("status", json!({})) });
+                                c.spawn(async move |weak, c| {
+                                    if let Ok(status) = count.await {
+                                        let _ = weak.update(c, |s, c| {
+                                            if s.generation == ticket {
+                                                s.data.queued =
+                                                    status["queued"].as_u64().unwrap_or_default();
+                                                c.notify();
+                                            }
+                                        });
+                                    }
+                                })
+                                .detach();
+                            }
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    });
 }

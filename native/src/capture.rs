@@ -1,20 +1,17 @@
 use super::*;
 use std::fs;
 
-fn folder(path: &str) -> Result<PathBuf> {
+fn folder(store: &Store, path: &str) -> Result<PathBuf> {
     if path.is_empty() {
-        return dirs::picture_dir()
-            .or_else(dirs::document_dir)
-            .map(|root| root.join("Smoke Todo"))
-            .ok_or_else(|| anyhow::anyhow!("자동 저장 폴더를 선택하세요."));
+        return Ok(vault::root(store).join("Captures"));
     }
     let path = PathBuf::from(path);
     ensure!(path.is_absolute(), "폴더의 전체 경로를 입력하세요.");
     Ok(path)
 }
 
-fn prepare_folder(path: &str) -> Result<PathBuf> {
-    let dir = folder(path)?;
+fn prepare_folder(store: &Store, path: &str) -> Result<PathBuf> {
+    let dir = folder(store, path)?;
     fs::create_dir_all(&dir)
         .map_err(|e| anyhow::anyhow!("저장 폴더를 열 수 없습니다: {} · {e}", dir.display()))?;
     Ok(dir)
@@ -23,7 +20,7 @@ fn prepare_folder(path: &str) -> Result<PathBuf> {
 fn change_folder(store: &Store, path: &str) -> Result<Value> {
     let mut settings = store.settings()?;
     let path = path.trim().trim_matches('"');
-    prepare_folder(path)?;
+    prepare_folder(store, path)?;
     settings.capture_folder = path.to_owned();
     command(store, "save_settings", json!({"settings":settings}))?;
     Ok(json!({"message":"캡처 저장 폴더를 변경했습니다."}))
@@ -32,7 +29,8 @@ fn change_folder(store: &Store, path: &str) -> Result<Value> {
 impl Console {
     pub(super) fn capture_options(&self, settings: &Value, cx: &Cx) -> Div {
         let enabled = settings["capture_auto_save"] == true;
-        let path = folder(text(settings, "capture_folder"))
+        let custom = text(settings, "capture_folder").to_owned();
+        let path = folder(&self.store, &custom)
             .map(|p| p.display().to_string())
             .unwrap_or_default();
         let toggle = self.button(
@@ -48,7 +46,7 @@ impl Console {
                     move |store| {
                         let mut settings = store.settings()?;
                         if !enabled {
-                            prepare_folder(&settings.capture_folder)?;
+                            prepare_folder(store, &settings.capture_folder)?;
                         }
                         settings.capture_auto_save = !enabled;
                         command(store, "save_settings", json!({"settings":settings}))
@@ -63,11 +61,26 @@ impl Console {
             s.choose_path("캡처 저장 폴더 선택", true, change_folder, w, c);
             Ok(())
         });
-        let path_label = muted(path.clone(), cx).text_color(cx.theme().ring);
+        let path_label = muted(path, cx).text_color(cx.theme().ring);
+        let open = self.button("PNG 폴더 열기", cx, |s, _, c| {
+            let dir = prepare_folder(&s.store, &s.store.settings()?.capture_folder)?;
+            c.open_with_system(&dir);
+            Ok(())
+        });
+        let originals = self.button("캡처 원본 폴더", cx, |s, _, c| {
+            c.open_with_system(&s.store.root().join("assets/captures"));
+            Ok(())
+        });
+        let reset = (!custom.is_empty()).then(|| {
+            self.button("워크스페이스 기본값", cx, |s, w, c| {
+                s.submit(|store| change_folder(store, ""), w, c);
+                Ok(())
+            })
+        });
         let manual = self.button("경로 입력", cx, move |s, w, c| {
             s.form(
                 "캡처 저장 폴더 · 비워 두면 기본 경로 사용",
-                path.clone(),
+                custom.clone(),
                 change_folder,
                 w,
                 c,
@@ -95,7 +108,13 @@ impl Console {
                     .child(manual),
             )
             .child(muted(hint, cx))
-            .child(path_label)
+            .child(
+                toolbar()
+                    .child(path_label)
+                    .child(open.ghost())
+                    .child(originals.ghost())
+                    .children(reset),
+            )
     }
 }
 
@@ -162,7 +181,7 @@ mod files {
     }
 
     fn export(store: &Store, resource: &Value, directory: &str) -> Result<PathBuf> {
-        let dir = prepare_folder(directory)?;
+        let dir = prepare_folder(store, directory)?;
         let bytes = store.asset(text(resource, "id"), false)?;
         let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S%.3f");
         let path = dir.join(format!("SmokeTodo_{stamp}_{}.png", &key()[..8]));
