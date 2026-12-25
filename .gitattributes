@@ -1,5 +1,8 @@
 * text=auto eol=lf
 /LICENSE -text
+/LICENSE-GPUI-ASSETS.txt -text
+/LICENSE-RUST-EMBEDDED.txt -text
+/LICENSE-RUST-SUPPLEMENT.txt -text
 /THIRD_PARTY_NOTICES.txt -text
 *.ttf binary
 *.ico binary

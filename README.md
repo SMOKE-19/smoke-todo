@@ -2,7 +2,7 @@
 
 Windows에서 업무를 보드와 캘린더로 관리하고, 문서·화면 캡처·Excel 표를 업무에 연결하는 데스크톱 앱입니다. 검토에 사용한 자료를 증거로 고정하고 명세의 조건별로 검증 결과를 남길 수 있습니다. 업무 완료 여부는 검증 결과와 별도로 직접 결정합니다.
 
-**이 저장소는 소스 전용 0.2.5 개발본입니다. 기존 v0.2.5 릴리스와 동일한 소스가 아닙니다.** 이 개발본에서 기존 DB를 열면 형식이 v4로 바뀌어 기존 릴리스로 다시 열 수 없습니다. 첫 실행은 빈 폴더에서 시작하거나 원본을 보존한 사본을 사용하세요.
+**0.2.6에서 기존 DB를 열면 형식이 v4로 변경됩니다.** v0.2.5로는 갱신된 DB를 열 수 없습니다. 이전 앱을 트레이에서 종료하고 백업한 다음, 빈 폴더에서 시작하거나 **이전 데이터 복사 후 열기**로 사본을 사용하세요.
 
 [사용 안내](docs/USAGE.md) · [Excel 표와 증거](docs/EXCEL.md) · [명세와 검증기](docs/VERIFIERS.md)
 
@@ -35,15 +35,34 @@ cargo build --locked -p smoke-todo-core --bin smoke-todo-verifier
 
 기본 빌드 결과는 `target/debug/`에 생성됩니다. 검증기 CLI의 명령과 입출력은 [검증기 안내](docs/VERIFIERS.md)를 참고하세요.
 
+## Windows x64 설치 파일 만들기
+
+위 MSVC 환경에 Rust 1.100.0(표준 라이브러리 `COPYRIGHT-library.html` 포함), Node.js 22 이상, Python 3.11 이상, NSIS와 7-Zip을 준비하세요. `makensis`, `7z`, `python`이 `PATH`에 있어야 합니다.
+
+```powershell
+cargo fetch --locked
+node scripts/build-native.mjs --candidate
+```
+
+`artifacts/candidates/`에 `smoke-todo-0.2.6-gpui-windows-x64-setup.exe`와 `latest.json`이 생성됩니다. 빌드는 게시하거나 설치하지 않습니다. `Get-FileHash`로 설치 파일은 `sha256`, 설치된 `smoke-todo.exe`는 `exeSha256`과 비교하세요. 업데이트 전에는 트레이에서 앱을 종료하세요.
+
 ## 라이선스와 고지
 
 Smoke Todo가 자체 작성한 코드와 문서는 [Apache License 2.0](LICENSE)으로 제공합니다. 외부 코드·글꼴·아이콘 등의 조건은 [제3자 고지](THIRD_PARTY_NOTICES.txt)를 확인하세요. 동봉한 Smoke UI 0.1.0은 별도 구성품입니다. 자체 코드의 [라이선스](native/vendor/smoke-ui/LICENSE), [NOTICE](native/vendor/smoke-ui/NOTICE), [제3자 고지](native/vendor/smoke-ui/THIRD-PARTY.md)를 함께 확인하세요.
 
-Rust 의존성의 고지 초안을 만들려면 Python 3.11 이상에서 다음을 실행하세요. `--output`에는 소스 폴더 밖의 **아직 없는** 폴더를 지정합니다.
+[Windows Rust 보충 고지](LICENSE-RUST-SUPPLEMENT.txt)에는 `fxhash`와 `mac`의 Apache-2.0 선택 근거, `seahash`의 MIT 원문, `selectors`의 MPL-2.0 전문과 [해당 버전 소스](https://static.crates.io/crates/selectors/selectors-0.31.0.crate) 안내가 있습니다. 재배포 시 `LICENSE`, `THIRD_PARTY_NOTICES.txt`와 보충 고지를 함께 제공하세요. `selectors`를 수정했다면 수정본 소스를 제공하고 안내도 변경해야 합니다.
+
+설치 파일에는 [화면·셰이더 고지](LICENSE-GPUI-ASSETS.txt), `vendor/smoke-ui/`의 고지, Rust 표준 라이브러리 고지와 `THIRD-PARTY-RUST.txt`도 포함됩니다. MinGW 빌드는 런타임 고지를 추가합니다. 재배포 시 이 파일들을 함께 유지하세요. GPUI Kit의 원본 대조가 끝나지 않은 아이콘 12개는 Lucide 아이콘으로 대체합니다.
+
+고지 초안을 만들려면 Python 3.11 이상에서 다음을 실행하세요. `--output`에는 소스 폴더 밖의 **아직 없는** 폴더를 지정합니다.
 
 ```powershell
 cargo fetch --locked
-python scripts/cargo_notices.py --package smoke-todo-gpui --pins scripts/license-pins.toml --output ..\smoke-todo-notices
+python scripts/cargo_notices.py --package smoke-todo-gpui --pins scripts/license-pins.toml --require-normal-text --binary-notices --expect-lock (Get-Content scripts/reviewed-lock.sha256) --output ..\smoke-todo-notices
 ```
 
 생성된 `evidence.json`에서 출처와 누락 항목을, `THIRD-PARTY-NOTICES.all.txt`와 `THIRD-PARTY-NOTICES.normal.txt`에서 전체 및 Windows x64 MSVC 일반 의존성의 후보 고지를 검토하세요. 이 초안은 기존 고지나 실제 배포 구성에 대한 검토를 대신하지 않습니다.
+
+`--binary-notices`는 앱과 검증기의 Windows 일반 의존성과 [내장 코드 고지](LICENSE-RUST-EMBEDDED.txt)를 대상으로 설치용 `THIRD-PARTY-RUST.txt`를 별도로 만듭니다. `Cargo.lock` 변경 시 의존성과 고지를 검토한 후에만 [기준 SHA-256](scripts/reviewed-lock.sha256)을 갱신하세요. 감사 자료와 초안은 배포하지 마세요.
+
+`bundled-review`는 배포 패키지에서 직접 찾은 원문이 아니라 [고정한 해시](scripts/license-pins.toml)와 일치하는 보충 고지입니다. `--require-normal-text`는 대상 일반 의존성, `--require-text`는 전체 의존성에 원문 후보가 하나라도 없으면 1로 종료합니다. 수집 오류나 보충 고지 해시 불일치는 2입니다. MinGW는 `--target x86_64-pc-windows-gnu`와 다른 출력 폴더를 사용하세요.

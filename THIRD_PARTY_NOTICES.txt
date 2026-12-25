@@ -1,3 +1,6 @@
+Additional Rust dependencies: see LICENSE-RUST-SUPPLEMENT.txt and LICENSE.
+The supplement includes the MPL-2.0 terms and source download for selectors.
+
 Excel HTML Paste / excel-html-clipboard
 https://github.com/SMOKE-19/obsidian-excel-html-paste
 Rust CF_HTML transport and HTML preservation behavior adapted for Smoke Todo.

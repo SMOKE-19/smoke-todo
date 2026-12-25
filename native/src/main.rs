@@ -8,6 +8,7 @@ mod capture_options;
 mod clipboard;
 mod detail;
 mod forest;
+mod icons;
 mod layout_config;
 #[cfg(windows)]
 mod native;
@@ -1012,7 +1013,7 @@ fn main() -> Result<()> {
     };
     let startup = vault::Startup::read()?;
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(icons::Icons)
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx| {
             gpui_kit::init(cx);

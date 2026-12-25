@@ -15,19 +15,20 @@ jobs:
   notices:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    env:
-      LOCK_SHA256: 427dc803a9a08a3bb5d713c5ad42ad6cd7a6762bc1168f332d0adf97f4fe6a62
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
       - name: Verify locked inputs and generate temporary review drafts
         run: |
+          LOCK_SHA256=$(cat scripts/reviewed-lock.sha256)
           echo "$LOCK_SHA256  Cargo.lock" | sha256sum --check
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           cargo fetch --locked
-          python3 -B scripts/cargo_notices.py --package smoke-todo-gpui --pins scripts/license-pins.toml \
-            --output "$RUNNER_TEMP/notices" --expect-lock "$LOCK_SHA256"
+          for target in x86_64-pc-windows-msvc x86_64-pc-windows-gnu; do
+            python3 -B scripts/cargo_notices.py --package smoke-todo-gpui --pins scripts/license-pins.toml \
+              --target "$target" --binary-notices --require-normal-text --output "$RUNNER_TEMP/notices-$target" --expect-lock "$LOCK_SHA256"
+          done
 
   cargo:
     needs: notices
