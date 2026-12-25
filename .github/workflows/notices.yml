@@ -1,0 +1,57 @@
+name: Rust checks and locked notice review
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: 1.100.0
+
+jobs:
+  notices:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      LOCK_SHA256: 427dc803a9a08a3bb5d713c5ad42ad6cd7a6762bc1168f332d0adf97f4fe6a62
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify locked inputs and generate temporary review drafts
+        run: |
+          echo "$LOCK_SHA256  Cargo.lock" | sha256sum --check
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          cargo fetch --locked
+          python3 -B scripts/cargo_notices.py --package smoke-todo-gpui --pins scripts/license-pins.toml \
+            --output "$RUNNER_TEMP/notices" --expect-lock "$LOCK_SHA256"
+
+  cargo:
+    needs: notices
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwayland-dev libxkbcommon-x11-dev libfontconfig1-dev libpipewire-0.3-dev libclang-dev libxcb1-dev libssl-dev libvulkan-dev
+      - run: rustup toolchain install ${{ env.RUSTUP_TOOLCHAIN }} --profile minimal --component clippy
+      - run: cargo check --locked --workspace
+      - run: cargo build --locked --workspace --bins
+      - run: cargo test --locked --workspace
+      - run: cargo clippy --locked -p smoke-todo-core --all-targets -- -D warnings
+      - run: cargo clippy --locked -p smoke-todo-gpui --all-targets

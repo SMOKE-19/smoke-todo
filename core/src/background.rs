@@ -1,21 +1,16 @@
 use super::*;
-use crate::{
-    assets::read_bounded,
-    model::{id, now},
-};
+use crate::model::{id, now};
 use anyhow::{Context, bail};
-use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use std::{
-    fs,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::Receiver,
     },
-    time::{Instant, UNIX_EPOCH},
+    time::Instant,
 };
-use walkdir::WalkDir;
 
-const MAX_DOC: u64 = 512 * 1024;
+mod vault;
+use vault::{Vault, read_document_once};
 
 // Only foreground clones own this handle. A restart must not race the previous
 // worker closing its WAL connection or recovering a verifier it is still running.
@@ -43,55 +38,17 @@ pub(crate) fn start(
     observer: impl Fn(i64, i64) + Send + 'static,
 ) -> Result<Worker> {
     let store = store.clone();
-    let watcher_wake = store.wake.clone();
     let wake = store.wake.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let stopping = stop.clone();
+    let mut vault = Vault::default();
     let handle = std::thread::Builder::new()
         .name("work-console-worker".into())
         .stack_size(1024 * 1024)
         .spawn(move || {
-            let dirty = Arc::new(AtomicBool::new(true));
-            let mut watch_path = String::new();
-            let mut watcher = None;
-            let mut last_scan = Instant::now();
             let mut previous_status = None;
             while !stopping.load(Ordering::Acquire) {
-                if let Ok(settings) = store.settings() {
-                    if watch_path != settings.vault
-                        || (watcher.is_none() && last_scan.elapsed() >= Duration::from_secs(60))
-                    {
-                        watcher = None;
-                        watch_path = settings.vault;
-                        if !watch_path.is_empty() {
-                            let dirty = dirty.clone();
-                            let wake = watcher_wake.clone();
-                            watcher = notify::recommended_watcher(
-                                move |result: notify::Result<notify::Event>| {
-                                    if result.is_err()
-                                        || result.is_ok_and(|event| !event.kind.is_access())
-                                    {
-                                        dirty.store(true, Ordering::Release);
-                                        let _ = wake.try_send(());
-                                    }
-                                },
-                            )
-                            .and_then(|mut watcher: RecommendedWatcher| {
-                                watcher.watch(Path::new(&watch_path), RecursiveMode::Recursive)?;
-                                Ok(watcher)
-                            })
-                            .ok();
-                        }
-                        dirty.store(true, Ordering::Release);
-                    }
-                    if !watch_path.is_empty()
-                        && (dirty.swap(false, Ordering::AcqRel)
-                            || last_scan.elapsed() >= Duration::from_secs(900))
-                    {
-                        last_scan = Instant::now();
-                        let _ = store.db().and_then(|db| queue(&db, "vault", ""));
-                    }
-                }
+                vault.poll(&store);
                 if let Ok(counts) = job_counts(&store)
                     && previous_status != Some(counts)
                 {
@@ -101,10 +58,10 @@ pub(crate) fn start(
                 if stopping.load(Ordering::Acquire) {
                     break;
                 }
-                if run_one(&store).unwrap_or(false) {
+                if run_one(&store, &mut vault).unwrap_or(false) {
                     continue;
                 }
-                let _ = rx.recv_timeout(Duration::from_secs(15));
+                let _ = rx.recv_timeout(vault.timeout());
             }
         })?;
     Ok(Worker {
@@ -124,7 +81,7 @@ fn job_counts(store: &Store) -> Result<(i64, i64)> {
     Ok((count("queued")? + count("running")?, count("failed")?))
 }
 
-fn run_one(store: &Store) -> Result<bool> {
+fn run_one(store: &Store, vault: &mut Vault) -> Result<bool> {
     let (job, kind, target) = {
         let mut db = store.db()?;
         let tx = db.transaction()?;
@@ -143,9 +100,7 @@ fn run_one(store: &Store) -> Result<bool> {
         (job, kind, target)
     };
     let result = match kind.as_str() {
-        "vault" => store
-            .settings()
-            .and_then(|settings| scan(store, &settings.vault)),
+        "vault" => vault.refresh(store),
         "context" => refresh_context(store, &job, &target),
         "verification" => crate::contracts::run_verification(store, &target),
         "checkpoint" => crate::contracts::checkpoint_completed(store, &target),
@@ -159,151 +114,18 @@ fn run_one(store: &Store) -> Result<bool> {
     Ok(true)
 }
 
-fn scan(store: &Store, vault: &str) -> Result<()> {
-    if vault.is_empty() {
-        return Ok(());
-    }
-    let root = Path::new(vault)
-        .canonicalize()
-        .context("Vault is unavailable")?;
-    ensure!(root.is_dir(), "Vault must be a directory");
-    let generation = id();
-    let mut incomplete = false;
-    for file in WalkDir::new(&root)
-        .max_open(8)
-        .into_iter()
-        .filter_entry(|e| e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.'))
-    {
-        let file = match file {
-            Ok(file) => file,
-            Err(_) => {
-                incomplete = true;
-                continue;
-            }
-        };
-        if !file.file_type().is_file() || !is_markdown(file.path()) {
-            continue;
-        }
-        let metadata = match file.metadata() {
-            Ok(metadata) => metadata,
-            Err(_) => {
-                incomplete = true;
-                continue;
-            }
-        };
-        if metadata.len() > MAX_DOC {
-            continue;
-        }
-        let Some(relative) = file.path().strip_prefix(&root)?.to_str() else {
-            continue;
-        };
-        let modified = metadata
-            .modified()?
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
-        let stamp = format!("{}:{}", modified.as_nanos(), metadata.len());
-        {
-            let db = store.db()?;
-            if read_settings(&db)?.vault != vault {
-                return Ok(());
-            }
-            if db.execute(
-                "UPDATE vault_files SET generation=?1 WHERE path=?2 AND modified=?3",
-                params![generation, relative, stamp],
-            )? > 0
-            {
-                continue;
-            }
-        }
-        let content = match read_document_path(&root, relative) {
-            Ok(content) => content,
-            Err(_) => {
-                incomplete = true;
-                continue;
-            }
-        };
-        let title = file
-            .path()
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or(relative);
-        let mut db = store.db()?;
-        let tx = db.transaction()?;
-        if read_settings(&tx)?.vault != vault {
-            return Ok(());
-        }
-        let rowid: i64 = tx.query_row(
-            "INSERT INTO vault_files VALUES(?1,?2,?3) ON CONFLICT(path) DO UPDATE SET modified=excluded.modified,generation=excluded.generation RETURNING rowid",
-            params![relative,stamp,generation], |r| r.get(0),
-        )?;
-        tx.execute("DELETE FROM vault_fts WHERE rowid=?1", [rowid])?;
-        tx.execute(
-            "INSERT INTO vault_fts(rowid,path,title,content) VALUES(?1,?2,?3,?4)",
-            params![rowid, relative, title, content],
-        )?;
-        queue_vault_context(&tx, vault, relative)?;
-        tx.commit()?;
-    }
-    ensure!(
-        !incomplete,
-        "Some Vault entries could not be read; existing index entries were retained"
-    );
-    let mut db = store.db()?;
-    let tx = db.transaction()?;
-    if read_settings(&tx)?.vault == vault {
-        {
-            let mut select = tx.prepare("SELECT path FROM vault_files WHERE generation<>?1")?;
-            for relative in select.query_map([&generation], |r| r.get::<_, String>(0))? {
-                queue_vault_context(&tx, vault, &relative?)?;
-            }
-        }
-        tx.execute("DELETE FROM vault_fts WHERE rowid IN (SELECT rowid FROM vault_files WHERE generation<>?1)", [&generation])?;
-        tx.execute(
-            "DELETE FROM vault_files WHERE generation<>?1",
-            [&generation],
-        )?;
-    }
-    tx.commit()?;
-    Ok(())
-}
-
-fn queue_vault_context(db: &Connection, vault: &str, relative: &str) -> Result<()> {
-    let mut select = db.prepare_cached(
-        "SELECT c.task_id FROM resources r JOIN context_links c ON c.resource_id=r.id
-        WHERE r.source_type='VAULT' AND r.source_key=?1",
-    )?;
-    for target in select.query_map([format!("{vault}\n{relative}")], |r| r.get::<_, String>(0))? {
-        queue_context(db, &target?)?;
-    }
-    Ok(())
-}
-
-fn is_markdown(path: &Path) -> bool {
-    path.extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|s| s.eq_ignore_ascii_case("md"))
-}
-
-fn read_document_path(root: &Path, relative: &str) -> Result<String> {
-    use std::path::Component;
-    let path = Path::new(relative);
-    ensure!(
-        path.components().all(
-            |part| matches!(part, Component::Normal(s) if !s.to_string_lossy().starts_with('.'))
-        ),
-        "Invalid Vault document path"
-    );
-    let target = root.join(path).canonicalize()?;
-    ensure!(
-        target.starts_with(root) && is_markdown(&target) && fs::metadata(&target)?.is_file(),
-        "Invalid Vault document"
-    );
-    Ok(String::from_utf8_lossy(&read_bounded(&target, MAX_DOC)?).into_owned())
-}
-
+// The interactive reader owns no database lock. A save may briefly remove the
+// original name or deny sharing; never sleep in a context signature transaction.
 pub(crate) fn read_document(settings: &Settings, path: &str) -> Result<String> {
-    ensure!(!settings.vault.is_empty(), "Vault is not configured");
-    read_document_path(&Path::new(&settings.vault).canonicalize()?, path)
+    let mut result = read_document_once(settings, path);
+    for delay in [10, 40] {
+        if !result.as_ref().is_err_and(vault::transient) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(delay));
+        result = read_document_once(settings, path);
+    }
+    result
 }
 
 pub(crate) fn context_signature(db: &Connection, target: &str) -> Result<String> {
@@ -329,7 +151,7 @@ pub(crate) fn context_signature(db: &Connection, target: &str) -> Result<String>
                 .source_key
                 .split_once('\n')
                 .filter(|(root, _)| *root == settings.vault)
-                .map(|(_, relative)| read_document(&settings, relative).ok());
+                .map(|(_, relative)| read_document_once(&settings, relative).ok());
             hash.update(serde_json::to_vec(&content)?);
         }
     }

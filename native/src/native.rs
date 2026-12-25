@@ -2,6 +2,7 @@ use smoke_todo_core::image::DynamicImage;
 
 use crate::capture::{Area, RESELECT, Shot};
 
+#[path = "native/displays.rs"]
 mod displays;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -13,7 +14,7 @@ pub enum Capture {
 
 pub fn capture(mode: Capture, root: &std::path::Path) -> anyhow::Result<Option<Shot>> {
     use windows_sys::Win32::UI::HiDpi::*;
-    // capture::take owns this thread for one shot. Set physical coordinates before
+    // capture::acquire owns this thread for one shot. Set physical coordinates before
     // inspecting the desktop, opening the selector or acquiring the screen DC.
     anyhow::ensure!(
         !unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }
@@ -152,19 +153,4 @@ fn capture_windows(rect: Area, select: bool) -> Result<Option<(DynamicImage, Are
         ReleaseDC(null_mut(), screen);
         result
     }
-}
-
-pub fn foreground() -> isize {
-    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() as isize }
-}
-
-pub fn restore_focus(window: isize) {
-    #[cfg(windows)]
-    if window != 0 {
-        unsafe {
-            windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(window as _);
-        }
-    }
-    #[cfg(not(windows))]
-    let _ = window;
 }

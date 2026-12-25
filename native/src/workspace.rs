@@ -1,18 +1,9 @@
 use anyhow::{Context, Result, ensure};
 use chrono::{Datelike, Days, Local, Months, NaiveDate, SecondsFormat, TimeZone, Utc};
 use serde_json::{Value, json};
-use smoke_todo_core::Store;
+use smoke_todo_core::{Store, application};
 
 pub const PAGE: usize = 30;
-pub const STATUSES: &[&str] = &[
-    "INBOX",
-    "TODO",
-    "IN_PROGRESS",
-    "WAITING",
-    "DONE",
-    "CANCELLED",
-    "ARCHIVED",
-];
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub enum Page {
@@ -216,17 +207,17 @@ impl Page {
                 }
             }
             Self::Tree(parent) => query("task_children", json!({"parent":parent}))?,
-            Self::Board(project) => {
-                let mut columns = json!({});
-                for status in STATUSES {
-                    columns[*status] = query(
-                        "board",
-                        json!({"status":status,"checks":true,"project":if project=="INBOX"{None}else{Some(project)}}),
-                    )?;
-                }
-                columns
-            }
+            Self::Board(project) => application::board(
+                store,
+                (project != "INBOX").then_some(project.as_str()),
+                PAGE + 1,
+                offset,
+            )?,
             Self::Projects => query("projects", json!({}))?,
+            Self::Search {
+                scope: "search",
+                text,
+            } => application::search(store, text, PAGE + 1, offset)?,
             Self::Search { scope, text } => query(scope, json!({"q":text}))?,
             Self::Graph => query("graph", json!({}))?,
             Self::Captures => {

@@ -65,10 +65,16 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 Cascadia Mono (https://github.com/microsoft/cascadia-code)
+Version v2407.24, ttf/static/ (Regular, Italic, Bold, BoldItalic)
+Source: https://github.com/microsoft/cascadia-code/releases/tag/v2407.24
+License: https://github.com/microsoft/cascadia-code/blob/v2407.24/LICENSE
 Copyright (c) 2019 - Present, Microsoft Corporation,
 with Reserved Font Name Cascadia Code.
 
 JetBrains Mono
+Version v2.304, fonts/ttf/ (Regular, Italic, Bold, BoldItalic)
+Source: https://github.com/JetBrains/JetBrainsMono/releases/tag/v2.304
+License: https://github.com/JetBrains/JetBrainsMono/blob/v2.304/OFL.txt
 Copyright 2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono)
 
 This Font Software is licensed under the SIL Open Font License, Version 1.1.

@@ -1,47 +1,46 @@
-use smoke_todo_core::image::{DynamicImage, RgbaImage};
+use anyhow::{Result, ensure};
+use smoke_todo_core::{
+    Store,
+    excel::{Paste, clipboard},
+    image::{DynamicImage, RgbaImage},
+};
 
-pub enum Clipboard {
-    Text(String),
-    Image(DynamicImage),
-}
-
-pub fn read(kind: &str) -> Result<Clipboard, String> {
-    let mut clipboard = arboard::Clipboard::new().map_err(|e| e.to_string())?;
-    match kind {
-        "text" => Ok(Clipboard::Text(
-            clipboard.get_text().map_err(|e| e.to_string())?,
-        )),
-        "image" => {
-            let data = clipboard.get_image().map_err(|e| e.to_string())?;
-            if data.width.saturating_mul(data.height) > 32_000_000 {
-                return Err("이미지 해상도 한도를 넘었습니다".into());
-            }
-            let rgba = RgbaImage::from_raw(
-                data.width as u32,
-                data.height as u32,
-                data.bytes.into_owned(),
-            )
-            .ok_or("Invalid clipboard pixels")?;
-            Ok(Clipboard::Image(DynamicImage::ImageRgba8(rgba)))
-        }
-        _ => Err("Unknown clipboard type".into()),
-    }
-}
-
-pub fn paste_excel(
-    store: &smoke_todo_core::Store,
-    request: smoke_todo_core::excel::Paste,
-) -> Result<serde_json::Value, String> {
-    use smoke_todo_core::excel::clipboard;
-    let (html, sequence) = clipboard::read().map_err(|e| e.to_string())?;
-    let image = match read("image") {
-        Ok(Clipboard::Image(image)) => Some(image),
-        _ => None,
+pub fn image(clipboard: &mut arboard::Clipboard) -> Result<Option<DynamicImage>> {
+    let data = match clipboard.get_image() {
+        Ok(data) => data,
+        Err(arboard::Error::ContentNotAvailable) => return Ok(None),
+        Err(e) => return Err(e.into()),
     };
-    if clipboard::sequence() != sequence {
-        return Err("복사된 표가 바뀌었습니다. 다시 붙여넣으세요".into());
+    ensure!(
+        data.width.saturating_mul(data.height) <= 32_000_000,
+        "이미지 해상도 한도를 넘었습니다"
+    );
+    let rgba = RgbaImage::from_raw(
+        data.width as u32,
+        data.height as u32,
+        data.bytes.into_owned(),
+    )
+    .ok_or_else(|| anyhow::anyhow!("Invalid clipboard pixels"))?;
+    Ok(Some(DynamicImage::ImageRgba8(rgba)))
+}
+
+pub struct ExcelClipboard {
+    pub html: String,
+    pub image: Option<DynamicImage>,
+}
+
+impl ExcelClipboard {
+    pub fn read() -> Result<Self> {
+        let (html, sequence) = clipboard::read()?;
+        let image = image(&mut arboard::Clipboard::new()?)?;
+        ensure!(
+            clipboard::sequence() == sequence,
+            "복사된 표가 바뀌었습니다. 다시 붙여넣으세요"
+        );
+        Ok(Self { html, image })
     }
-    store
-        .save_excel(request, &html, image.as_ref())
-        .map_err(|e| e.to_string())
+
+    pub fn save(&self, store: &Store, request: Paste) -> Result<serde_json::Value> {
+        store.save_excel(request, &self.html, self.image.as_ref())
+    }
 }

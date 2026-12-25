@@ -1,0 +1,54 @@
+# Missing revision or repository. Leads are not verified source matches.
+["libappindicator-sys@0.10.0"]
+checksum = "0b76d3d67eb285f611b14654cd097f52eb7e83acc2b59913147f8ac695b61149"
+revision = "d9cfa26a20f9f1f91869d0253acd7d5adeda9999"
+path_in_vcs = "sys"
+repository = "https://github.com/tauri-apps/libappindicator-rs"
+basis = "Repository from libappindicator 0.10.0 .changes/config.json; same packaged VCS revision."
+
+["fxhash@0.2.1"]
+checksum = "c31b6d751ae2c7f11320402d34e41349dd1016f8d5d45e48c4312bc8625af50c"
+revision = "537570af68de22d2f4bbdd5bee5d6e07268e6f42"
+path_in_vcs = ""
+basis = "Cargo.toml.orig and lib.rs blobs match. Check Rust attribution in lib.rs."
+["block@0.1.6"]
+checksum = "0d8c1fef690941d3e7788d328517591fecc684c084084702d6ff1641e993699a"
+revision = "47178790cfc9d4a8b092051d8b413b78bd31254a"
+path_in_vcs = ""
+basis = "Tag 0.1.6; Cargo.toml blob matches."
+
+["mac@0.1.1"]
+checksum = "c41e0c4fef86961ac6d6f8a82609f55f31b05e4fce149ac5710e439df7619ba4"
+revision = "66afc663b68a65633ea165c742b5a9c6734581c2"
+path_in_vcs = ""
+basis = "Tag 0.1.1; Cargo.toml blob matches."
+
+["malloc_buf@0.0.6"]
+checksum = "62bb907fe88d54d8d9ce32a3cceab4218ed2f6b7d35617cafe9adf84e43919cb"
+revision = "a7811e5f4c6f9685dd57ad9bfe34e9bf6b0ba4f9"
+path_in_vcs = ""
+basis = "Tag 0.0.6; version matches but Cargo.toml blob differs."
+
+["objc-foundation@0.1.1"]
+checksum = "1add1b659e36c9607c7aab864a76c7a4c2760cd0cd2e120f3fb8b952c7e22bf9"
+revision = "0c157a59b7931430ed5ac7839381470b0c516d3c"
+path_in_vcs = ""
+basis = "Tag 0.1.1; Cargo.toml blob matches."
+
+["objc_id@0.1.1"]
+checksum = "c92d4ddb4bd7b50d730c215ff871754d0da6b2178849f8a2a2ab69712d0c073b"
+revision = "6527cdf28fef2b155c67c1681f548ecfd794003c"
+path_in_vcs = ""
+basis = "Tag 0.1.1; Cargo.toml.orig blob matches."
+
+["winapi-i686-pc-windows-gnu@0.4.0"]
+checksum = "ac3b87c63620426dd9b991e5ce0329eff545bccbbb34f3be09ff6fb6ab51b7b6"
+revision = "9497609ef44cc9bcd16cd2411c0ee6ccaf5483aa"
+path_in_vcs = "i686"
+basis = "Subcrate Cargo.toml.orig blob matches; import libraries not compared."
+
+["winapi-x86_64-pc-windows-gnu@0.4.0"]
+checksum = "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f"
+revision = "9497609ef44cc9bcd16cd2411c0ee6ccaf5483aa"
+path_in_vcs = "x86_64"
+basis = "Subcrate Cargo.toml.orig blob matches; import libraries not compared."

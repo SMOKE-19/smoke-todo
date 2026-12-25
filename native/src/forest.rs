@@ -1,4 +1,5 @@
 use super::*;
+use navigation::Destination;
 use workspace::rows;
 
 #[derive(Default)]
@@ -6,6 +7,7 @@ pub(super) struct Workbench {
     pub calendar_day: Option<chrono::NaiveDate>,
     pub compose_day: Option<chrono::NaiveDate>,
     pub selected: Option<String>,
+    pub selection_origin: Option<FocusHandle>,
     pub board: Option<(String, usize)>,
     pub board_scroll: ScrollHandle,
     pub column_scroll: ScrollHandle,
@@ -20,10 +22,10 @@ pub(super) struct Workbench {
     pub notice_open: bool,
     pub picks: Value,
     pub return_page: Option<Page>,
+    pub palette_origin: Option<Page>,
 }
 
 pub fn theme(mode: ThemeMode, window: Option<&mut Window>, cx: &mut App) {
-    Theme::change(mode, window, cx);
     let tokens: Value = serde_json::from_str(include_str!("../design-tokens.json")).unwrap();
     let colors = &tokens[if mode == ThemeMode::Dark {
         "dark"
@@ -31,50 +33,26 @@ pub fn theme(mode: ThemeMode, window: Option<&mut Window>, cx: &mut App) {
         "light"
     }];
     let color = |k: &str| Hsla::from(rgb(u32::from_str_radix(&text(colors, k)[1..], 16).unwrap()));
-    Theme::update(cx, |t| {
-        let c = &mut t.colors;
-        c.background = color("bg");
-        c.foreground = color("text");
-        c.sidebar = color("side");
-        c.sidebar_foreground = color("muted");
-        c.secondary = color("surface");
-        c.secondary_foreground = c.foreground;
-        c.muted = c.sidebar;
-        c.muted_foreground = color("muted");
-        c.border = color("line");
-        c.input = color("strong");
-        c.skeleton = c.input;
-        c.sidebar_border = c.border;
-        c.accent = color("accent-bg");
-        c.accent_foreground = color("accent");
-        c.sidebar_accent = c.accent;
-        c.sidebar_accent_foreground = c.accent_foreground;
-        c.ring = c.accent_foreground;
-        c.caret = c.ring;
-        c.link = c.ring;
-        c.selection = c.ring.opacity(0.32);
-        c.primary = color("primary");
-        c.primary_foreground = color("onprimary");
-        c.primary_hover = c.primary.opacity(0.9);
-        c.primary_active = c.primary.opacity(0.82);
-        c.button_primary = c.primary;
-        c.button_primary_foreground = c.primary_foreground;
-        c.button_primary_hover = c.primary_hover;
-        c.button_primary_active = c.primary_active;
-        c.button = c.secondary;
-        c.button_foreground = c.foreground;
-        c.button_hover = color("hover");
-        c.button_active = c.accent;
-        c.list_hover = c.button_hover;
-        c.success = color("green");
-        c.danger = color("red");
-        c.warning = color("yellow");
-        c.info = color("blue");
-        c.drag_border = c.ring;
-        c.drop_target = c.accent;
-        c.scrollbar_thumb = c.input;
-        c.scrollbar_thumb_hover = color("dim");
-    });
+    let palette = smoke_ui::theme::Palette {
+        background: color("bg"),
+        foreground: color("text"),
+        sidebar: color("side"),
+        secondary: color("surface"),
+        muted: color("muted"),
+        border: color("line"),
+        input: color("strong"),
+        highlight: color("accent-bg"),
+        focus: color("accent"),
+        primary: color("primary"),
+        on_primary: color("onprimary"),
+        hover: color("hover"),
+        success: color("green"),
+        danger: color("red"),
+        warning: color("yellow"),
+        info: color("blue"),
+        dim: color("dim"),
+    };
+    smoke_ui::theme::apply(mode, window, cx, &palette);
 }
 
 pub fn local_time(value: &str) -> String {
@@ -128,27 +106,6 @@ pub fn display(value: &str) -> &str {
     }
 }
 
-pub fn panel(cx: &App) -> Div {
-    stack()
-        .bg(cx.theme().secondary)
-        .border_1()
-        .border_color(cx.theme().border)
-        .rounded(px(7.))
-        .p_3()
-}
-pub fn muted(label: impl Into<String>, cx: &App) -> Div {
-    div()
-        .text_size(px(12.))
-        .text_color(cx.theme().muted_foreground)
-        .child(label.into())
-}
-pub fn section(label: impl Into<String>) -> Div {
-    div()
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_size(px(15.))
-        .child(label.into())
-}
-
 impl Console {
     pub(super) fn project(&self, id: &str) -> String {
         rows(&self.data.projects)
@@ -189,6 +146,7 @@ impl Console {
     }
     fn nav_row(
         &self,
+        id: String,
         page: Page,
         icon: IconName,
         label: String,
@@ -199,11 +157,7 @@ impl Console {
         let hover = t.list_hover;
         let ring = t.ring;
         div()
-            .id(SharedString::from(format!(
-                "nav-{}-{}",
-                page.title(),
-                if let Page::Board(id) = &page { id } else { "" }
-            )))
+            .id(SharedString::from(id))
             .flex()
             .items_center()
             .gap_2()
@@ -242,24 +196,39 @@ impl Console {
                 .text_size(px(11.))
                 .font_weight(FontWeight::SEMIBOLD)
         };
-        let row = |p: Page, icon| {
+        let row = |target: Destination, icon| {
+            let p = target.page(self);
             let active = p.title() == self.page.title()
                 || (matches!(p, Page::Board(_))
                     && (self.page.task_id().is_some() || matches!(self.page, Page::Excel { .. })));
-            self.nav_row(p.clone(), icon, p.title().into(), active, cx)
+            let cmd = target.command();
+            self.nav_row(
+                format!("nav.{}", cmd.id),
+                p,
+                icon,
+                cmd.label.into(),
+                active,
+                cx,
+            )
         };
         let mut list = stack()
             .gap_0()
             .child(
-                self.link(self.keys.hint("새 업무", "todo"), Page::Compose(None), cx)
-                    .primary()
-                    .icon(IconName::Plus)
-                    .h(px(32.)),
+                self.action_button(
+                    "nav.create",
+                    self.keys.hint("새 업무", Destination::Create.command().id),
+                    cx,
+                    |s, w, c| s.go(Destination::Create.page(s), w, c),
+                )
+                .primary()
+                .icon(IconName::Plus)
+                .h(px(32.)),
             )
             .child(self.nav_row(
-                Page::Palette,
+                "nav.quick".into(),
+                Destination::Quick.page(self),
                 IconName::Search,
-                self.keys.hint("통합 검색", "quick"),
+                self.keys.hint("통합 검색", Destination::Quick.command().id),
                 matches!(
                     self.page,
                     Page::Palette
@@ -271,21 +240,15 @@ impl Console {
                 cx,
             ))
             .child(group("WORKSPACE"))
-            .child(row(Page::Today, IconName::Inbox))
-            .child(row(self.board_page(), IconName::LayoutDashboard))
-            .child(row(
-                Page::Calendar(
-                    self.ui
-                        .calendar_day
-                        .unwrap_or_else(|| chrono::Local::now().date_naive()),
-                ),
-                IconName::Calendar,
-            ))
-            .child(row(Page::Tree(None), IconName::GalleryVerticalEnd))
-            .child(row(Page::Projects, IconName::Folder))
+            .child(row(Destination::Today, IconName::Inbox))
+            .child(row(Destination::Board, IconName::LayoutDashboard))
+            .child(row(Destination::Calendar, IconName::Calendar))
+            .child(row(Destination::Tree, IconName::GalleryVerticalEnd))
+            .child(row(Destination::Projects, IconName::Folder))
             .child(group("PROJECTS"));
         for p in rows(&self.data.projects).take(8) {
             list = list.child(self.nav_row(
+                format!("nav.project.{}", text(p, "id")),
                 Page::Board(text(p, "id").into()),
                 IconName::Square,
                 text(p, "title").into(),
@@ -302,21 +265,16 @@ impl Console {
         list = list
             .child(group("KNOWLEDGE"))
             .child(self.nav_row(
-                Page::Notes(String::new()),
+                "nav.notes".into(),
+                Destination::Notes.page(self),
                 IconName::FileText,
-                "문서 · 보드".into(),
+                Destination::Notes.command().label.into(),
                 matches!(self.page, Page::Notes(_) | Page::Note(_)),
                 cx,
             ))
-            .child(row(
-                Page::Search {
-                    scope: "vault",
-                    text: String::new(),
-                },
-                IconName::BookOpen,
-            ))
-            .child(row(Page::Captures, IconName::Frame))
-            .child(row(Page::Graph, IconName::Network));
+            .child(row(Destination::Vault, IconName::BookOpen))
+            .child(row(Destination::Captures, IconName::Frame))
+            .child(row(Destination::Graph, IconName::Network));
         stack()
             .gap_0()
             .w(px(if self.ui.compact { 176. } else { 210. }))
@@ -350,8 +308,8 @@ impl Console {
                     .border_t_1()
                     .border_color(t.border)
                     .pt_2()
-                    .child(row(Page::Queue, IconName::Cpu))
-                    .child(row(Page::Settings, IconName::Settings)),
+                    .child(row(Destination::Queue, IconName::Cpu))
+                    .child(row(Destination::Settings, IconName::Settings)),
             )
     }
     pub(super) fn layout(&self, label: Div, cx: &Cx) -> Div {
@@ -376,12 +334,6 @@ impl Console {
                 .child(muted("/", cx));
         }
         let crumb = div().child(self.page.title());
-        #[cfg(feature = "ux-probe")]
-        let crumb = if self.page.task_id().is_some() {
-            ux_probe::label(crumb, self.page.title())
-        } else {
-            crumb
-        };
         bar = bar
             .child(div().flex_1().min_w_0().flex().child(crumb.truncate()))
             .child(
@@ -403,12 +355,19 @@ impl Console {
                 .ghost(),
             );
         let detail = self.page.task_id().is_some();
-        let mut heading = toolbar().child(label).child(div().flex_1());
+        let mut heading = toolbar().child(label);
+        if matches!(self.page, Page::Board(_)) && self.form.is_none() {
+            // Keep reload reachable when the inspector overlays the right edge.
+            heading = heading.child(self.layout_reload_button(cx));
+        }
+        heading = heading.child(div().flex_1());
         if matches!(self.page, Page::Today | Page::Board(_) | Page::Tree(_)) {
             heading = heading.child(
-                self.link("업무 추가", Page::Compose(None), cx)
-                    .primary()
-                    .icon(IconName::Plus),
+                self.action_button("heading.create", "업무 추가", cx, |s, w, c| {
+                    s.go(Destination::Create.page(s), w, c)
+                })
+                .primary()
+                .icon(IconName::Plus),
             );
         }
         let mut pane = stack().min_w_0().p_5().gap_4();
@@ -421,13 +380,12 @@ impl Console {
             pane = pane.child(self.composer(cx));
         } else if self.ui.failed {
             pane = pane.child(
-                panel(cx)
-                    .child("불러오지 못했습니다")
+                smoke_ui::components::feedback("불러오지 못했습니다", cx)
                     .child(self.notice.clone())
                     .child(self.pager(0, cx)),
             );
         } else if self.loading {
-            pane = pane.child(muted("읽는 중…", cx));
+            pane = pane.child(smoke_ui::components::feedback("읽는 중…", cx));
         } else if detail {
             pane = pane.child(self.detail(cx));
         } else {
@@ -484,30 +442,14 @@ impl Console {
                 ),
                 cx,
             ));
-        let mut body = div()
-            .flex()
-            .flex_1()
-            .min_h_0()
-            .relative()
-            .child(content.child(pane));
-        if matches!(self.page, Page::Board(_))
-            && self.form.is_none()
-            && let Some(info) = self.inspector(cx)
-        {
-            let mut side = div()
-                .id("inspector")
-                .bg(t.sidebar)
-                .border_l_1()
-                .border_color(t.border)
-                .w(px(300.))
-                .h_full()
-                .overflow_y_scroll()
-                .flex_shrink_0();
-            if self.ui.compact || self.ui.narrow_board {
-                side = side.absolute().right_0().top_0().occlude();
-            }
-            body = body.child(side.child(info));
-        }
+        let inspector =
+            if matches!(self.page, Page::Board(_)) && self.form.is_none() && !self.loading {
+                self.inspector(cx)
+            } else {
+                None
+            };
+        let mut body =
+            smoke_ui::shell::split(content.child(pane), inspector, self.ui.narrow_board, cx);
         if self.assistant.visible {
             let mut side = self
                 .assistant_panel(cx)
@@ -542,24 +484,6 @@ impl Console {
                     ))),
             );
         }
-        let root = div();
-        #[cfg(feature = "ux-probe")]
-        let root = ux_probe::watch(root, "panels");
-        root.size_full()
-            .flex()
-            .text_size(px(14.))
-            .bg(t.background)
-            .text_color(t.foreground)
-            .child(self.nav(cx))
-            .child(
-                stack()
-                    .gap_0()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .child(bar)
-                    .child(body)
-                    .child(status),
-            )
+        smoke_ui::shell::frame(div(), self.nav(cx), bar, body, status, cx)
     }
 }

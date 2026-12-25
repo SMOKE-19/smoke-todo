@@ -188,6 +188,27 @@ impl Console {
                 })
                 .ghost(),
             );
+        let status = self.store.note_index_status();
+        let message = if status["error"] == true {
+            "색인 오류 · 원본 검색 중 · 자동 재시도".to_owned()
+        } else if status["scanning"] == true {
+            "문서 대조 중 · 원본 검색 사용".to_owned()
+        } else if status["ready"] == true {
+            "문서 색인 최신".to_owned()
+        } else {
+            format!(
+                "색인 갱신 대기 {}건 · 변경된 원본도 검색",
+                status["pending"]
+            )
+        };
+        let index = toolbar().child(muted(message, cx)).child(
+            self.button("색인 다시 만들기", cx, |s, _, c| {
+                s.store.refresh_note_index();
+                s.reload(c);
+                Ok(())
+            })
+            .ghost(),
+        );
         let create = toolbar()
             .child(
                 div()
@@ -209,6 +230,7 @@ impl Console {
             .max_w(px(920.))
             .mx_auto()
             .child(search)
+            .child(index)
             .child(panel(cx).child(crumbs).child(create));
         // Also expose drafts whose files have since been moved or deleted externally.
         let mut drafts = self

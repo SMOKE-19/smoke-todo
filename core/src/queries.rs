@@ -128,6 +128,8 @@ impl Store {
                 let mut cards = collect(db, "SELECT json_object('id',id,'title',json_extract(body,'$.title'),'project_id',project_id,
                     'status',status,'priority',priority,'revision',json_extract(body,'$.revision'),
                     'scheduled_at',scheduled_at,'due_at',due_at,'board_order',board_order,
+                    'estimated_minutes',body->>'estimated_minutes',
+                    'parent_id',parent_id,'required_child',body->'required_child',
                     'archived_from',body->>'archived_from','lifecycle',body->>'lifecycle','objective',body->>'objective',
                     'children',(SELECT count(*) FROM tasks c WHERE c.parent_id=tasks.id),
                     'completed',(SELECT count(*) FROM tasks c WHERE c.parent_id=tasks.id AND
@@ -162,6 +164,7 @@ impl Store {
                 let state = args["state"].as_str().unwrap_or("");
                 collect(db, "SELECT json_object('id',id,'title',json_extract(body,'$.title'),'status',status,'project_id',project_id,
                     'revision',json_extract(body,'$.revision'),'scheduled_at',scheduled_at,'due_at',due_at,
+                    'priority',priority,'estimated_minutes',body->>'estimated_minutes','lifecycle',body->>'lifecycle',
                     'recent',EXISTS(SELECT 1 FROM context_links WHERE task_id=tasks.id AND linked_at>strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 day')),
                     'pending',EXISTS(SELECT 1 FROM proposals WHERE task_id=tasks.id AND state='PENDING'))
                     FROM tasks WHERE status NOT IN ('ARCHIVED','CANCELLED')

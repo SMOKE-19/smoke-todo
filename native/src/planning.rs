@@ -1,17 +1,23 @@
 use super::*;
 use chrono::{Datelike, Days, Local, Months, NaiveDate};
-use workspace::{PAGE, STATUSES, rows};
+use smoke_todo_core::application::STATUSES;
+use smoke_ui::components::{feedback, toolbar};
+use task_surface::{Placement, TaskCard, TaskKey};
+use workspace::{PAGE, rows};
 
 #[derive(Clone)]
-struct Card(Value);
+struct TaskDrag {
+    key: TaskKey,
+    title: SharedString,
+}
 
-impl Render for Card {
+impl Render for TaskDrag {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .rounded_md()
             .bg(cx.theme().background)
             .p_2()
-            .child(text(&self.0, "title").to_owned())
+            .child(self.title.clone())
     }
 }
 
@@ -71,89 +77,50 @@ impl Console {
         }
         div().child(div().id("graph-scroll").overflow_x_scroll().child(map))
     }
-    fn card(&self, row: &Value, cx: &Cx) -> Stateful<Div> {
-        let t = cx.theme();
-        let task = text(row, "id").to_owned();
-        let board = matches!(self.page, Page::Board(_));
-        let selected = board && self.ui.selected.as_ref() == Some(&task);
-        let mut header = toolbar().gap_1().child(
-            muted(self.project(text(row, "project_id")), cx)
-                .flex_1()
-                .truncate(),
-        );
-        if selected {
-            header = header.child(IconName::Check);
-        }
-        if let p @ ("HIGH" | "URGENT" | "LOW") = text(row, "priority") {
-            header = header.child(muted(display(p), cx).text_color(if p == "URGENT" {
-                t.danger
-            } else {
-                t.warning
-            }));
-        }
-        let mut meta = toolbar().gap_1();
-        for (field, label) in [("scheduled_at", "예정"), ("due_at", "마감")] {
-            if let Some(date) = row[field].as_str() {
-                let date = local_time(date);
-                meta = meta.child(muted(
-                    format!("{label} {}", date.get(5..10).unwrap_or(&date)),
-                    cx,
-                ));
-            }
-        }
-        if row["children"].as_u64().unwrap_or(0) > 0 {
-            meta = meta.child(muted(
-                format!("하위 {}/{}", row["completed"], row["children"]),
-                cx,
-            ));
-        }
-        let hover = t.list_hover;
-        let ring = t.ring;
+
+    fn task_card<'a>(&'a self, row: &'a Value) -> TaskCard<'a> {
+        TaskCard::new(row, &row["summary"], &self.data.projects)
+    }
+
+    fn card(&self, card: TaskCard, place: Placement, cx: &Cx) -> Stateful<Div> {
+        let task = card.key.id.clone();
+        let board = place == Placement::Board;
+        let selected = board && self.ui.selected.as_deref() == Some(&*task);
+        let id = SharedString::from(place.action_id(&task));
+        let hover = cx.theme().list_hover;
+        let ring = cx.theme().ring;
         let activate = move |s: &mut Console, w: &mut Window, c: &mut Cx| {
             if s.saving {
                 return;
             }
             if board {
-                s.ui.selected = Some(task.clone());
-                c.notify();
-            } else if let Err(e) = s.go(Page::Task(task.clone()), w, c) {
+                s.select_card(task.to_string(), w, c);
+            } else if let Err(e) = s.go(Page::Task(task.to_string()), w, c) {
                 s.notice = e.to_string();
+                c.notify();
             }
         };
         let key_activate = activate.clone();
-        let mut card = stack()
-            .gap_1()
-            .min_w_0()
-            .rounded(px(6.))
-            .p_3()
-            .border_1()
-            .border_color(if selected { ring } else { t.border })
-            .bg(if selected { t.accent } else { t.secondary });
-        if board {
-            card = card.min_h(px(100.)).child(header);
-        }
-        card.child(
-            div()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(text(row, "title").to_owned()),
-        )
-        .child(meta)
-        .child(self.verdicts(&row["summary"], true, cx))
-        .id(SharedString::from(text(row, "id").to_owned()))
-        .focusable()
-        .tab_index(0)
-        .cursor_pointer()
-        .hover(move |d| d.bg(hover))
-        .focus(move |d| d.border_color(ring))
-        .drag_over::<Card>(move |d, _, _, _| d.border_t_2().border_color(ring))
-        .on_click(cx.listener(move |s, _, w, c| activate(s, w, c)))
-        .on_key_down(cx.listener(move |s, e: &KeyDownEvent, w, c| {
-            if e.keystroke.key == "enter" {
-                key_activate(s, w, c);
-                c.stop_propagation();
-            }
-        }))
-        .on_drag(Card(row.clone()), |card, _, _, c| c.new(|_| card.clone()))
+        let view = card
+            .card(&self.layout_config.active, place, selected, cx)
+            .id(id)
+            .focusable()
+            .tab_index(0)
+            .cursor_pointer()
+            .hover(move |d| d.bg(hover))
+            .focus(move |d| d.border_color(ring))
+            .on_click(cx.listener(move |s, _, w, c| activate(s, w, c)))
+            .on_key_down(cx.listener(move |s, e: &KeyDownEvent, w, c| {
+                if e.keystroke.key == "enter" {
+                    key_activate(s, w, c);
+                    c.stop_propagation();
+                }
+            }));
+        let drag = TaskDrag {
+            key: card.key,
+            title: card.title,
+        };
+        view.on_drag(drag, |card, _, _, c| c.new(|_| card.clone()))
     }
 
     pub(super) fn board(&self, cx: &Cx) -> Div {
@@ -208,36 +175,42 @@ impl Console {
                         )),
                 );
             for row in rows(cards).take(PAGE) {
-                let before = row["id"].clone();
-                col = col.child(self.card(row, cx).on_drop(cx.listener(
-                    move |s, drag: &Card, w, c| {
-                        c.stop_propagation();
-                        if drag.0["id"] != before {
-                            s.drop_card(&drag.0, status, Some(before.clone()), w, c);
-                        }
-                    },
-                )));
+                let card = self.task_card(row);
+                let before = card.key.id.clone();
+                let ring = t.ring;
+                col = col.child(
+                    self.card(card, Placement::Board, cx)
+                        .drag_over::<TaskDrag>(move |d, _, _, _| d.border_t_2().border_color(ring))
+                        .on_drop(cx.listener(move |s, drag: &TaskDrag, w, c| {
+                            c.stop_propagation();
+                            if drag.key.id != before {
+                                s.drop_card(&drag.key, status, Some(&before), w, c);
+                            }
+                        })),
+                );
             }
             if n == 0 {
-                col = col.child(muted("업무 없음", cx).px_2().py_3());
+                col = col.child(feedback("업무 없음", cx).px_2().py_3());
             }
             if status == "INBOX" {
                 col = col.child(
-                    self.link("업무 추가", Page::Compose(None), cx)
-                        .ghost()
-                        .icon(IconName::Plus),
+                    self.action_button("board:inbox:add", "업무 추가", cx, |s, w, c| {
+                        s.go(Page::Compose(None), w, c)
+                    })
+                    .ghost()
+                    .icon(IconName::Plus),
                 );
             }
             let ring = t.ring;
             columns = columns.child(
-                col.drag_over::<Card>(move |d, _, _, _| d.border_color(ring))
-                    .on_drop(cx.listener(move |s, drag: &Card, w, c| {
-                        s.drop_card(&drag.0, status, None, w, c)
+                col.drag_over::<TaskDrag>(move |d, _, _, _| d.border_color(ring))
+                    .on_drop(cx.listener(move |s, drag: &TaskDrag, w, c| {
+                        s.drop_card(&drag.key, status, None, w, c)
                     })),
             );
         }
         let mut tools = toolbar().child(
-            self.button("모든 프로젝트", cx, |s, w, c| {
+            self.action_button("board:projects", "모든 프로젝트", cx, |s, w, c| {
                 if matches!(&s.page,Page::Board(id) if id=="INBOX") {
                     return s.go(Page::Projects, w, c);
                 }
@@ -246,11 +219,17 @@ impl Console {
             .icon(IconName::LayoutDashboard),
         );
         if project != "INBOX" {
-            tools = tools.child(self.link(self.project(project), Page::Projects, cx));
+            tools = tools.child(self.action_button(
+                format!("board:{project}:projects"),
+                self.project(project),
+                cx,
+                |s, w, c| s.go(Page::Projects, w, c),
+            ));
         }
         tools = tools
             .child(
-                self.button(
+                self.action_button(
+                    "board:toggle-closed",
                     if self.ui.show_closed {
                         "활성 업무만"
                     } else {
@@ -273,8 +252,8 @@ impl Console {
                 cx,
             ));
         if self.ui.show_closed || self.ui.compact {
-            for (label, sign) in [("←", -1.), ("→", 1.)] {
-                tools = tools.child(self.button(label, cx, move |s, _, _| {
+            for (id, label, sign) in [("board:left", "←", -1.), ("board:right", "→", 1.)] {
+                tools = tools.child(self.action_button(id, label, cx, move |s, _, _| {
                     let scroll = &s.ui.column_scroll;
                     let x =
                         (scroll.offset().x - px(350. * sign)).clamp(-scroll.max_offset().x, px(0.));
@@ -296,62 +275,76 @@ impl Console {
             .take(if self.ui.show_closed { 7 } else { 4 })
             .flat_map(|k| rows(&self.data.data[*k]).take(PAGE))
             .find(|r| r["id"] == selected)?;
-        let list = &self.data.data[text(card, "status")];
+        let card = self.task_card(card);
+        let list = &self.data.data[card.status];
         let i = rows(list).position(|r| r["id"] == selected)?;
         let mut order = toolbar();
-        for (label, before) in [
-            ("위로", i.checked_sub(1)),
-            (
-                "아래로",
-                (i + 1 < rows(list).count().min(PAGE)).then_some(i + 2),
-            ),
-        ] {
-            if let Some(idx) = before {
-                let args = json!({"id":selected,"revision":card["revision"],"status":card["status"],"before_id":list[idx]["id"]});
-                order = order.child(self.operation(label, "move_task", args, cx));
-            }
+        if i > 0 {
+            order = order.child(self.move_button(
+                "inspector",
+                &card,
+                detail::Movement::Up(text(&list[i - 1], "id")),
+                cx,
+            ));
         }
+        if i + 1 < rows(list).count().min(PAGE) {
+            // The extra row beyond PAGE is the anchor when moving to the last visible slot.
+            let next = list[i + 2]["id"].as_str();
+            order =
+                order.child(self.move_button("inspector", &card, detail::Movement::Down(next), cx));
+        }
+        let target = selected.to_owned();
+        let layout = &self.layout_config.active;
         Some(
             stack()
-                .gap_3()
-                .p_4()
+                .gap(px(layout.density.spacing()))
+                .p(px(layout.density.spacing() + 4.))
                 .child(
                     toolbar()
                         .child(section("업무 미리보기"))
                         .child(div().flex_1())
                         .child(
-                            self.button("닫기", cx, |s, _, _| {
-                                s.ui.selected = None;
-                                Ok(())
-                            })
+                            self.action_button(
+                                format!("inspector:{selected}:close"),
+                                "닫기",
+                                cx,
+                                |s, w, c| {
+                                    s.dismiss_inspector(w, c);
+                                    Ok(())
+                                },
+                            )
                             .ghost()
                             .icon(IconName::Close),
                         ),
                 )
-                .child(section(text(card, "title")))
-                .child(text(card, "objective").to_owned())
-                .child(self.properties(card, &card["summary"], cx))
-                .child(self.moves(card, cx))
+                .child(card.inspector(layout, cx))
+                .child(self.moves("inspector", &card, cx))
                 .child(order)
                 .child(
-                    self.link("업무 상세 열기", Page::Task(selected.into()), cx)
-                        .primary()
-                        .icon(IconName::ArrowRight),
+                    self.action_button(
+                        format!("inspector:{selected}:open"),
+                        "업무 상세 열기",
+                        cx,
+                        move |s, w, c| s.go(Page::Task(target.clone()), w, c),
+                    )
+                    .primary()
+                    .icon(IconName::ArrowRight),
                 ),
         )
     }
 
-    fn drop_card(
+    pub(super) fn drop_card(
         &mut self,
-        card: &Value,
+        card: &TaskKey,
         status: &str,
-        before: Option<Value>,
+        before: Option<&str>,
         w: &Window,
         c: &mut Cx,
     ) {
-        let args =
-            json!({"id":card["id"],"revision":card["revision"],"status":status,"before_id":before});
-        self.submit(move |store| command(store, "move_task", args), w, c);
+        if !self.saving {
+            let args = card.move_args(status, before);
+            self.submit(move |store| command(store, "move_task", args), w, c);
+        }
     }
 
     fn date_cell(
@@ -435,17 +428,31 @@ impl Console {
                     .pl_1()
                     .border_l_2()
                     .border_color(if due { t.warning } else { t.info })
-                    .id("calendar-preview")
-                    .on_drag(Card(task.clone()), |card, _, _, c| c.new(|_| card.clone())),
+                    .id(SharedString::from(format!(
+                        "calendar:{day}:preview:{}",
+                        text(task, "id")
+                    )))
+                    .on_drag(
+                        TaskDrag {
+                            key: TaskKey::from_row(task),
+                            title: text(task, "title").to_owned().into(),
+                        },
+                        |card, _, _, c| c.new(|_| card.clone()),
+                    ),
             );
         }
         if selected {
             let add = self
-                .button("＋ 업무 추가", cx, move |s, w, c| {
-                    c.stop_propagation();
-                    s.ui.calendar_day = Some(day);
-                    s.go(Page::Compose(None), w, c)
-                })
+                .action_button(
+                    format!("calendar:{day}:add"),
+                    "＋ 업무 추가",
+                    cx,
+                    move |s, w, c| {
+                        c.stop_propagation();
+                        s.ui.calendar_day = Some(day);
+                        s.go(Page::Compose(None), w, c)
+                    },
+                )
                 .primary()
                 .w_full()
                 .h(px(23.))
@@ -465,7 +472,7 @@ impl Console {
             .cursor_pointer()
             .hover(move |d| if selected { d } else { d.bg(hover) })
             .focus(move |d| d.border_color(focus))
-            .drag_over::<Card>(move |d, _, _, _| d.border_color(ring).bg(hover))
+            .drag_over::<TaskDrag>(move |d, _, _, _| d.border_color(ring).bg(hover))
             .on_click(cx.listener(move |s, _, _, c| {
                 if !s.saving {
                     s.ui.calendar_day = Some(day);
@@ -479,17 +486,13 @@ impl Console {
                     c.notify();
                 }
             }))
-            .on_drop(cx.listener(move |s, drag: &Card, w, c| {
+            .on_drop(cx.listener(move |s, drag: &TaskDrag, w, c| {
                 if s.saving {
                     return;
                 }
                 s.focus.focus(w, c);
                 s.ui.calendar_day = Some(day);
-                let args = json!({
-                    "id": drag.0["id"],
-                    "revision": drag.0["revision"],
-                    "fields": {"scheduled_at": day}
-                });
+                let args = drag.key.schedule_args(day);
                 s.submit(move |store| command(store, "edit_task", args), w, c);
             }))
     }
@@ -498,17 +501,25 @@ impl Console {
         let today = Local::now().date_naive();
         let first = month.with_day(1).unwrap();
         let (start, end) = workspace::month_grid(first);
-        let change = |label, target: Option<NaiveDate>| {
-            self.button(label, cx, move |s, w, c| {
+        let change = |id: &'static str, label, target: Option<NaiveDate>| {
+            self.action_button(id, label, cx, move |s, w, c| {
                 s.ui.calendar_day = target.is_none().then_some(today);
                 s.go(Page::Calendar(target.unwrap_or(today)), w, c)
             })
         };
         let controls = toolbar()
             .child(section(format!("{}년 {}월", first.year(), first.month())))
-            .child(change("이전 달", Some(first - Months::new(1))))
-            .child(change("오늘", None))
-            .child(change("다음 달", Some(first + Months::new(1))))
+            .child(change(
+                "calendar:prev",
+                "이전 달",
+                Some(first - Months::new(1)),
+            ))
+            .child(change("calendar:today", "오늘", None))
+            .child(change(
+                "calendar:next",
+                "다음 달",
+                Some(first + Months::new(1)),
+            ))
             .child(div().flex_1())
             .child(muted("▏예정", cx).text_color(cx.theme().info))
             .child(muted("▏마감", cx).text_color(cx.theme().warning));
@@ -554,14 +565,15 @@ impl Console {
                 tasks.len()
             )));
             if tasks.is_empty() {
-                agenda = agenda.child(muted("등록된 업무가 없습니다.", cx));
+                agenda = agenda.child(feedback("등록된 업무가 없습니다.", cx));
             } else {
                 let mut list = stack()
                     .id(("agenda", day.num_days_from_ce() as usize))
                     .max_h(px(180.))
                     .overflow_y_scroll();
                 for &idx in tasks {
-                    list = list.child(self.card(&self.data.data[idx], cx));
+                    let card = self.task_card(&self.data.data[idx]);
+                    list = list.child(self.card(card, Placement::Agenda, cx));
                 }
                 agenda = agenda.child(list);
             }
@@ -581,10 +593,10 @@ impl Console {
             .max_h(px(210.))
             .overflow_y_scroll();
         for card in rows(&self.data.resources).take(PAGE) {
-            list = list.child(self.card(card, cx));
+            list = list.child(self.card(self.task_card(card), Placement::Unscheduled, cx));
         }
         if count == 0 {
-            list = list.child(muted("미배정 업무가 없습니다.", cx));
+            list = list.child(feedback("미배정 업무가 없습니다.", cx));
         }
         unassigned = unassigned.child(list).child(self.pager(count, cx));
         side = side.child(unassigned);

@@ -1,3 +1,4 @@
+pub mod application;
 mod assets;
 mod background;
 mod backup;
@@ -28,15 +29,16 @@ use std::{
 #[derive(Clone)]
 pub struct Store {
     root: Arc<PathBuf>,
+    // Join the read-only indexer before closing the last writable WAL connection.
+    note_index: Arc<notes::SearchIndex>,
     db: Arc<Mutex<Connection>>,
     rag: Arc<Mutex<()>>,
     workspace_io: Arc<Mutex<()>>,
-    note_index: Arc<Mutex<notes::SearchIndex>>,
     evidence_cache: Arc<contracts::EvidenceCache>,
     wake: SyncSender<()>,
     worker: Option<Arc<background::Worker>>,
     // Keep the 0.2.5 desktop lock until the last connection (including the worker) closes.
-    _lock: Arc<std::fs::File>,
+    _lock: Arc<backup::WorkspaceLock>,
 }
 
 impl Store {
@@ -70,19 +72,19 @@ impl Store {
         let lock = backup::lock(&root)?;
         // A successful first open leaves a persistent marker in the existing lock file.
         // A missing drive or a deleted DB must not silently become a new empty store.
-        let first = lock.metadata()?.len() == 0;
+        let first = lock.0.metadata()?.len() == 0;
         let db = backup::open_workspace(&root, allow_create && first)?;
         if first {
-            lock.set_len(1)?;
-            lock.sync_all()?;
+            lock.0.set_len(1)?;
+            lock.0.sync_all()?;
         }
         let (wake, receiver) = sync_channel(1);
         let mut store = Self {
+            note_index: Arc::new(notes::SearchIndex::start(&root)),
             root: Arc::new(root),
             db: Arc::new(Mutex::new(db)),
             rag: Arc::new(Mutex::new(())),
             workspace_io: Arc::new(Mutex::new(())),
-            note_index: Default::default(),
             evidence_cache: Default::default(),
             wake,
             worker: None,

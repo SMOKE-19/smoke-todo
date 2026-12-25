@@ -205,7 +205,7 @@ impl Console {
             return None;
         }
         let id = self.ui.selected.as_deref()?;
-        workspace::STATUSES
+        smoke_todo_core::application::STATUSES
             .iter()
             .take(if self.ui.show_closed { 7 } else { 4 })
             .flat_map(|status| workspace::rows(&self.data.data[*status]).take(workspace::PAGE))

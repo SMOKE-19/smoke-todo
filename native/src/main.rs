@@ -2,12 +2,16 @@
 
 mod assistant;
 mod capture;
+#[path = "shell/capture_options.rs"]
+mod capture_options;
 #[cfg(windows)]
 mod clipboard;
 mod detail;
 mod forest;
+mod layout_config;
 #[cfg(windows)]
 mod native;
+mod navigation;
 mod note_links;
 mod notes;
 mod oc;
@@ -18,19 +22,19 @@ mod region;
 #[cfg(windows)]
 mod shell;
 mod shortcuts;
+mod task_form;
+mod task_surface;
 mod terminal;
-#[cfg(feature = "ux-probe")]
-mod ux_probe;
 mod vault;
 mod views;
 mod whiteboard;
 mod workspace;
 
 use anyhow::{Result, ensure};
-use forest::{display, local_time, muted, panel, section};
+use forest::{display, local_time};
 use gpui_kit::{
     component::{
-        ActiveTheme, IconName, Sizable, Theme, ThemeMode,
+        ActiveTheme, IconName, Sizable, ThemeMode,
         button::{Button, ButtonVariants},
         input::{Editor, EditorState, Input, InputState, Textarea, TextareaState},
     },
@@ -41,7 +45,9 @@ use smoke_todo_core::{
     Store,
     opencode::{Runner, SuggestRequest},
 };
+use smoke_ui::components::{muted, panel, section, stack, toolbar};
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use task_form::task_inputs;
 use uuid::Uuid;
 use workspace::{EMPTY_JOB, Page, Snapshot, parse_job, text, value_edit};
 
@@ -60,10 +66,9 @@ struct Console {
     choose_on_start: bool,
     focus: FocusHandle,
     ui: forest::Workbench,
+    layout_config: layout_config::Preferences,
     button_index: std::cell::Cell<usize>,
     store: Store,
-    #[cfg(feature = "ux-probe")]
-    study: Option<ux_probe::Study>,
     page: Page,
     offset: usize,
     generation: u64,
@@ -104,13 +109,11 @@ struct Console {
 fn key() -> String {
     Uuid::new_v4().to_string()
 }
-fn stack() -> Div {
-    div().flex().flex_col().gap_2()
-}
-fn toolbar() -> Div {
-    div().flex().flex_wrap().gap_2().items_center()
-}
 fn command(store: &Store, op: &str, mut args: Value) -> Result<Value> {
+    if op == "move_task" {
+        let movement = serde_json::from_value(args)?;
+        return smoke_todo_core::application::move_card(store, movement);
+    }
     args["op"] = json!(op);
     if args.get("key").is_none() {
         args["key"] = json!(key());
@@ -122,13 +125,14 @@ impl Console {
     fn new(store: Store, window: &mut Window, cx: &mut Cx) -> Self {
         let settings = store.settings().unwrap_or_default();
         let terminal = terminal::Dock::new(&store);
+        let layout_config = layout_config::Preferences::load(store.root());
+        let notice = layout_config.diagnostic.clone().unwrap_or_default();
         let mut view = Self {
             choose_on_start: false,
             focus: cx.focus_handle(),
             ui: Default::default(),
+            layout_config,
             button_index: Default::default(),
-            #[cfg(feature = "ux-probe")]
-            study: ux_probe::Study::open(&store),
             store,
             page: Page::Board("INBOX".into()),
             offset: 0,
@@ -141,7 +145,7 @@ impl Console {
             image: None,
             loading: false,
             saving: false,
-            notice: String::new(),
+            notice,
             search: cx.new(|cx| InputState::new(window, cx).placeholder("검색어")),
             title: cx.new(|cx| InputState::new(window, cx).placeholder("업무 제목")),
             contents: cx.new(|cx| {
@@ -213,7 +217,32 @@ impl Console {
         let label = label.into();
         let index = self.button_index.get();
         self.button_index.set(index + 1);
-        Button::new((SharedString::from(label.clone()), index))
+        self.bound_button(
+            (SharedString::from(label.clone()), index),
+            label,
+            cx,
+            action,
+        )
+    }
+
+    fn action_button(
+        &self,
+        id: impl Into<SharedString>,
+        label: impl Into<String>,
+        cx: &Cx,
+        action: impl Fn(&mut Self, &mut Window, &mut Cx) -> Result<()> + 'static,
+    ) -> Button {
+        self.bound_button(id.into(), label.into(), cx, action)
+    }
+
+    fn bound_button(
+        &self,
+        id: impl Into<ElementId>,
+        label: String,
+        cx: &Cx,
+        action: impl Fn(&mut Self, &mut Window, &mut Cx) -> Result<()> + 'static,
+    ) -> Button {
+        Button::new(id)
             .tab_stop(true)
             .small()
             .label(label)
@@ -287,6 +316,9 @@ impl Console {
     }
 
     fn go(&mut self, page: Page, w: &mut Window, cx: &mut Cx) -> Result<()> {
+        if matches!(page, Page::Palette) && !matches!(self.page, Page::Palette) {
+            self.ui.palette_origin = Some(self.page.clone());
+        }
         if let Page::Board(project) = &self.page {
             self.ui.board = Some((project.clone(), self.offset));
         }
@@ -325,6 +357,7 @@ impl Console {
                 self.offset = *offset;
             } else {
                 self.ui.selected = None;
+                self.ui.selection_origin = None;
                 self.ui.board_scroll = ScrollHandle::new();
                 self.ui.column_scroll = ScrollHandle::new();
             }
@@ -357,10 +390,6 @@ impl Console {
                 self.title.read(cx).focus_handle(cx).focus(w, cx);
             }
         }
-        #[cfg(feature = "ux-probe")]
-        if let Some(study) = &mut self.study {
-            study.navigate(&page);
-        }
         self.page = page;
         if matches!(self.page, Page::Palette) {
             self.search.read(cx).focus_handle(cx).focus(w, cx);
@@ -375,6 +404,31 @@ impl Console {
         self.generation += 1;
         let ticket = self.generation;
         let (page, store, offset) = (self.page.clone(), self.store.clone(), self.offset);
+        if matches!(page, Page::Notes(_)) {
+            let mut status = store.note_index_status();
+            cx.spawn(async move |weak, c| {
+                loop {
+                    c.background_executor()
+                        .timer(std::time::Duration::from_secs(1))
+                        .await;
+                    let active = weak.update(c, |s, c| {
+                        if s.generation != ticket {
+                            return false;
+                        }
+                        let next = s.store.note_index_status();
+                        if next != status {
+                            status = next;
+                            c.notify();
+                        }
+                        true
+                    });
+                    if !matches!(active, Ok(true)) {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         self.loading = true;
         self.ui.failed = false;
         self.data = Snapshot::default();
@@ -430,10 +484,6 @@ impl Console {
             let result = job.await;
             let _ = weak.update_in(cx, |s, w, c| {
                 s.saving = false;
-                #[cfg(feature = "ux-probe")]
-                if let Some(study) = &mut s.study {
-                    study.submitted(&s.page, &result);
-                }
                 match result {
                     Ok(result) => {
                         s.form = None;
@@ -653,11 +703,7 @@ impl Console {
         if self.yaml_mode {
             pane = pane.child(Editor::new(&self.yaml).h(px(320.)));
         } else {
-            pane = pane
-                .child("제목")
-                .child(Input::new(&self.title))
-                .child("내용")
-                .child(Textarea::new(&self.contents));
+            pane = task_inputs(pane, &self.title, &self.contents);
         }
         if !self.yaml_mode {
             let mut branch = toolbar();
@@ -810,8 +856,6 @@ impl Console {
                 },
             ));
         }
-        #[cfg(feature = "ux-probe")]
-        let pane = ux_probe::watch(pane, "editor");
         pane
     }
 }
@@ -871,8 +915,6 @@ impl Render for Console {
             .text_size(px(23.))
             .font_weight(FontWeight::BOLD)
             .child(self.page.title());
-        #[cfg(feature = "ux-probe")]
-        let label = ux_probe::label(label, self.page.title());
         self.layout(label, cx)
             .children(self.terminal_panel(width, cx))
             .id("workbench")
@@ -940,27 +982,9 @@ impl Render for Console {
                     c.stop_propagation();
                     return;
                 }
-                if s.form.is_none()
-                    && matches!(s.page, Page::Board(_))
-                    && e.keystroke.key == "escape"
-                {
-                    s.ui.selected = None;
-                    c.notify();
-                    return;
-                }
-                if s.keys.matches("quick", &e.keystroke) {
-                    if let Err(error) = s.go(Page::Palette, w, c) {
-                        s.notice = error.to_string();
-                    }
+                if s.handle_navigation(&e.keystroke, w, c) {
                     c.stop_propagation();
-                    return;
-                }
-                if matches!(s.page, Page::Compose(_)) && s.keys.matches("suggest", &e.keystroke) {
-                    if let Err(error) = s.suggest(c) {
-                        s.notice = error.to_string();
-                    }
-                    c.stop_propagation();
-                    c.notify();
+                    w.prevent_default();
                 } else if matches!(s.page, Page::Compose(_))
                     && !s.yaml_mode
                     && !e.keystroke.modifiers.shift
@@ -976,12 +1000,6 @@ impl Render for Console {
 }
 
 fn main() -> Result<()> {
-    #[cfg(not(feature = "ux-probe"))]
-    if std::env::args().any(|a| a == "--ux-probe") {
-        anyhow::bail!("Build with --features ux-probe to run the UX driver");
-    }
-    #[cfg(feature = "ux-probe")]
-    let probe = ux_probe::Request::read()?;
     #[cfg(windows)]
     let _instance = if std::env::var_os("SMOKE_TODO_DATA").is_none() {
         let Some(guard) = shell::instance_guard()? else {
@@ -1001,10 +1019,6 @@ fn main() -> Result<()> {
             terminal::load_fonts(cx);
             forest::theme(ThemeMode::Dark, None, cx);
             let bounds = Bounds::centered(None, size(px(1180.), px(780.)), cx);
-            #[cfg(feature = "ux-probe")]
-            let bounds = probe
-                .as_ref()
-                .map_or(bounds, |p| Bounds::centered(None, p.size, cx));
             let opts = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
@@ -1012,22 +1026,13 @@ fn main() -> Result<()> {
             gpui_kit::open_window(opts, cx, move |w, c| {
                 w.set_window_title("Smoke Todo");
                 c.new(|cx| {
-                    vault::Launcher::new(startup, w, cx, move |store, events, w, c| {
-                        #[cfg(feature = "ux-probe")]
-                        if let Some(request) = &probe {
-                            request.seed(&store)?;
-                        }
+                    vault::Launcher::new(startup, w, cx, |store, events, w, c| {
                         if std::fs::read_to_string(store.root().join("theme"))
                             .is_ok_and(|s| s == "light")
                         {
                             forest::theme(ThemeMode::Light, Some(w), c);
                         }
                         let console = c.new(|c| Console::new(store, w, c));
-                        #[cfg(feature = "ux-probe")]
-                        if let Some(request) = probe {
-                            request.start(console.clone(), w);
-                            return Ok(console);
-                        }
                         observe_jobs(&console, events, c);
                         #[cfg(windows)]
                         shell::connect(&console, w, c);

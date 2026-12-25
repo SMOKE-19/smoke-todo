@@ -31,7 +31,8 @@ impl Console {
         } else {
             serde_yaml_ng::to_string(initial).unwrap_or_default()
         };
-        self.button(label, cx, move |s, w, c| {
+        let action_id = format!("edit:{op}:{}:{field}", text(&args, "id"));
+        self.action_button(action_id, label, cx, move |s, w, c| {
             let args = args.clone();
             let retry_key = key();
             s.form(
@@ -74,12 +75,7 @@ impl Console {
                 return editor.child(self.note_links(cx));
             }
             Page::Settings=>return self.settings_view(cx),
-            Page::Palette=>{
-                return pane.child(Input::new(&self.search)).child(self.button("통합 검색",cx,|s,w,c|s.go(Page::Search{scope:"search",text:s.search.read(c).value().into()},w,c)).primary()).child(self.link(self.keys.hint("업무 추가","todo"),Page::Compose(None),cx))
-                    .child(self.link("업무 보드",Page::Board("INBOX".into()),cx))
-                    .child(self.link("캡처 및 빠른 메모",Page::Captures,cx))
-                    ;
-            }
+            Page::Palette=>return self.quick_actions(cx),
             Page::TaskTab{id,tab}=>return self.task_tab(id,tab,data,cx),
             Page::Run{task,..}=>return pane.child(self.link("검증 이력",Page::Contract(task.clone()),cx))
                 .child(serde_yaml_ng::to_string(data).unwrap_or_default()),
@@ -193,19 +189,22 @@ impl Console {
     }
 
     pub(super) fn pager(&self, count: usize, cx: &Cx) -> Div {
-        let mut bar = toolbar().child(self.button("새로 고침", cx, |s, _, c| {
-            s.reload(c);
-            Ok(())
-        }));
+        let mut bar =
+            toolbar().child(
+                self.action_button("page.refresh", "새로 고침", cx, |s, _, c| {
+                    s.reload(c);
+                    Ok(())
+                }),
+            );
         if self.offset > 0 {
-            bar = bar.child(self.button("이전", cx, |s, _, c| {
+            bar = bar.child(self.action_button("page.previous", "이전", cx, |s, _, c| {
                 s.offset = s.offset.saturating_sub(PAGE);
                 s.reload(c);
                 Ok(())
             }));
         }
         if count > PAGE {
-            bar = bar.child(self.button("다음", cx, |s, _, c| {
+            bar = bar.child(self.action_button("page.next", "다음", cx, |s, _, c| {
                 s.offset += PAGE;
                 s.reload(c);
                 Ok(())
@@ -1063,6 +1062,7 @@ impl Console {
         }
         stack().gap_4()
             .child(self.theme_options(cx))
+            .child(self.layout_options(cx))
             .child(self.vault_options(cx))
             .child(self.external_vault_options(cx))
             .child(self.omp_options(cx))

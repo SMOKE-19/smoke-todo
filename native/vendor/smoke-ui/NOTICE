@@ -1,0 +1,24 @@
+SMOKE UI (smoke-ui 0.1.0)
+
+The original SMOKE UI code, documentation, skill, examples, templates and
+source generated from those templates are licensed under the Apache License,
+Version 2.0 (Apache-2.0). See LICENSE.
+
+This license does not cover third-party material or determine the license
+of code and data added by application authors.
+
+Selected third-party notices
+
+GPUI Kit 0.13.0 (gpui-base, gpui-component and macros)
+Copyright 2024 - 2026 Longbridge <https://longbridge.com>
+GPUI (gpui-pre 0.3.16)
+Copyright 2022 - 2025 Zed Industries, Inc.
+Apache License, Version 2.0: see LICENSE-APACHE-DEPENDENCIES.
+
+gpui-kit-assets 0.13.0 includes Lucide 1.43.0 and Feather-derived icons.
+Copyright (c) 2026 Lucide Icons and Contributors
+Copyright (c) 2013-present Cole Bemis
+For the ISC and MIT notices and icon list see LICENSE-LUCIDE.
+
+See THIRD-PARTY.md for scope and provenance. This is not a complete list
+of notices for binaries, linked dependencies or embedded assets.

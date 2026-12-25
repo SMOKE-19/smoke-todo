@@ -209,6 +209,9 @@ pub(super) fn save(
     };
     publish(&tx, &mut doc, path, &key, Some((&hash, body.len())))?;
     replace()?;
+    // Once the file is published an older cache row must not mask it, even
+    // if the metadata transaction itself ends up failing.
+    store.note_index.changed(path);
     tx.commit()?;
     Ok(())
 }

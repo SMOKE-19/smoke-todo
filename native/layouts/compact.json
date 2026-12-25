@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "density": "compact",
+  "card": [
+    ["project"],
+    ["due_at", "priority"],
+    ["scheduled_at", "estimated_minutes", "children"]
+  ],
+  "inspector": [
+    ["status", "due_at", "priority", "scheduled_at", "estimated_minutes"],
+    ["project", "lifecycle", "revision"]
+  ]
+}

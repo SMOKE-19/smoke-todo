@@ -87,7 +87,17 @@ fn lock_path(root: &Path) -> Result<PathBuf> {
     Ok(root.with_extension("desktop.lock"))
 }
 
-pub(super) fn lock(root: &Path) -> Result<fs::File> {
+pub(super) struct WorkspaceLock(pub(super) fs::File);
+
+impl Drop for WorkspaceLock {
+    fn drop(&mut self) {
+        // A child between fork and exec can still hold a duplicate descriptor.
+        // Release the lock when our last Store closes, not when that child execs.
+        let _ = self.0.unlock();
+    }
+}
+
+pub(super) fn lock(root: &Path) -> Result<WorkspaceLock> {
     let path = lock_path(root)?;
     present(&path)?;
     let file = fs::File::options()
@@ -97,7 +107,7 @@ pub(super) fn lock(root: &Path) -> Result<fs::File> {
         .open(path)?;
     file.try_lock()
         .context("워크스페이스가 다른 창에서 사용 중입니다.")?;
-    Ok(file)
+    Ok(WorkspaceLock(file))
 }
 
 fn check_schema(db: &Connection) -> Result<i64> {
@@ -276,9 +286,9 @@ fn check_contract_assets(db: &Connection, root: &Path, destination: Option<&Path
     Ok(())
 }
 
-fn copy_workspaces(root: &Path, destination: &Path) -> Result<Value> {
+fn snapshot_workspaces(root: &Path, destination: Option<&Path>) -> Result<Value> {
     let mut files = Vec::new();
-    let target_root = destination.canonicalize()?;
+    let target_root = destination.map(Path::canonicalize).transpose()?;
     for name in MANAGED_FILES {
         let directory = root.join(name);
         match directory.symlink_metadata() {
@@ -290,10 +300,12 @@ fn copy_workspaces(root: &Path, destination: &Path) -> Result<Value> {
             Err(error) => return Err(error.into()),
         }
         // Never descend through a junction, or into a backup being created here.
-        ensure!(
-            !target_root.starts_with(directory.canonicalize()?),
-            "문서 및 작업 파일 폴더 안에 백업을 저장할 수 없습니다."
-        );
+        if let Some(target) = &target_root {
+            ensure!(
+                !target.starts_with(directory.canonicalize()?),
+                "문서 및 작업 파일 폴더 안에 백업을 저장할 수 없습니다."
+            );
+        }
         for entry in walkdir::WalkDir::new(&directory).follow_root_links(false) {
             let entry = entry?;
             let metadata = entry.path().symlink_metadata()?;
@@ -317,15 +329,17 @@ fn copy_workspaces(root: &Path, destination: &Path) -> Result<Value> {
             let relative = portable.as_str();
             let source = crate::verifier::relative_file(root, relative)?;
             let digest = crate::verifier::hash_file(&source)?;
-            let target = destination.join(relative);
-            fs::create_dir_all(target.parent().context("Missing workspace parent")?)?;
-            fs::copy(&source, &target)?;
-            sync_file(&target)?;
-            ensure!(
-                crate::verifier::hash_file(&target)? == digest
-                    && crate::verifier::hash_file(&source)? == digest,
-                "Workspace changed during backup"
-            );
+            if let Some(destination) = destination {
+                let target = destination.join(relative);
+                fs::create_dir_all(target.parent().context("Missing workspace parent")?)?;
+                fs::copy(&source, &target)?;
+                sync_file(&target)?;
+                ensure!(
+                    crate::verifier::hash_file(&target)? == digest
+                        && crate::verifier::hash_file(&source)? == digest,
+                    "Workspace changed during backup"
+                );
+            }
             files.push(json!({"path":relative,"digest":digest}));
         }
     }
@@ -413,7 +427,7 @@ fn read_manifest(root: &Path) -> Result<Value> {
     Ok(manifest)
 }
 
-fn validate(root: &Path) -> Result<()> {
+fn validate(root: &Path) -> Result<Option<uuid::Uuid>> {
     let manifest = read_manifest(root)?;
     let db = open_snapshot(root)?;
     check_assets(&db, root, None)?;
@@ -421,7 +435,35 @@ fn validate(root: &Path) -> Result<()> {
         manifest["workspace_files"].is_array(),
         "백업 문서 목록이 없습니다."
     );
-    check_workspaces(root, &manifest, None)
+    check_workspaces(root, &manifest, None)?;
+    Ok(restore_id(&manifest))
+}
+
+fn restore_id(manifest: &Value) -> Option<uuid::Uuid> {
+    manifest["restore_id"].as_str()?.parse().ok()
+}
+
+fn archive_path(root: &Path, restore: uuid::Uuid) -> Result<PathBuf> {
+    sibling(root, &format!("-before-restore-{restore}"))
+}
+
+// After the archive rename the restore is committed, even if cleanup failed.
+// Never delete an unrelated backup.json in an ordinary workspace.
+fn finish_committed_restore(root: &Path) -> Result<()> {
+    let path = root.join("backup.json");
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    if let Ok(file) = checked_file(root, "backup.json")
+        && let Ok(bytes) = assets::read_bounded(&file, MANIFEST_LIMIT)
+        && let Ok(manifest) = serde_json::from_slice::<Value>(&bytes)
+        && let Some(restore) = restore_id(&manifest)
+        && present(&archive_path(root, restore)?)?
+    {
+        fs::remove_file(path)?;
+        sync_directory(root)?;
+    }
+    Ok(())
 }
 
 fn sibling(root: &Path, suffix: &str) -> Result<PathBuf> {
@@ -431,6 +473,35 @@ fn sibling(root: &Path, suffix: &str) -> Result<PathBuf> {
         .to_os_string();
     name.push(suffix);
     Ok(root.with_file_name(name))
+}
+
+// A truncation exactly at an earlier commit looks like a complete WAL. If the
+// original SQLite wal-index survived, its duplicated native-endian header can
+// witness a later commit. Never open SQLite on the source or import the index.
+fn indexed_frames(source: &Path, wal: &Path, bytes: u64) -> Result<u32> {
+    use std::io::Read;
+    let name = "database/work.sqlite-shm";
+    if !present(&source.join(name))? {
+        return Ok(0);
+    }
+    let mut index = fs::File::open(checked_file(source, name)?)?;
+    let mut header = [0; 96];
+    if index.metadata()?.len() < header.len() as u64 {
+        return Ok(0);
+    }
+    index.read_exact(&mut header)?;
+    if header[..48] != header[48..] || header[..4] != 3_007_000_u32.to_ne_bytes() || header[12] != 1
+    {
+        return Ok(0);
+    }
+    if bytes >= 32 {
+        let mut wal_header = [0; 32];
+        fs::File::open(wal)?.read_exact(&mut wal_header)?;
+        if header[32..40] != wal_header[16..24] {
+            return Ok(0);
+        }
+    }
+    Ok(u32::from_ne_bytes(header[16..20].try_into().unwrap()))
 }
 
 // Copy the closed main DB and its crash journal under the same lock used by 0.2.5.
@@ -451,21 +522,33 @@ fn copy_closed_database(source: &Path, staging: &Path) -> Result<()> {
             );
         }
     }
+    let wal = staging.join("database/work.sqlite-wal");
+    let wal_bytes = if wal.try_exists()? {
+        wal.metadata()?.len()
+    } else {
+        0
+    };
+    let committed = indexed_frames(source, &wal, wal_bytes)?;
     let db =
         Connection::open_with_flags(staging.join(DATABASE), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    let wal = staging.join("database/work.sqlite-wal");
-    let recover_wal = wal.try_exists()? && wal.metadata()?.len() > 0;
     check_schema(&db)?;
-    if recover_wal {
+    if wal_bytes != 0 || committed != 0 {
         // SQLite can otherwise silently ignore a damaged WAL header and return
         // an older (sometimes empty) yet internally consistent main database.
         let (busy, frames, written): (i64, i64, i64) =
             db.query_row("PRAGMA wal_checkpoint(FULL)", [], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })?;
+        // FULL counts only SQLite's valid prefix. A torn or corrupt later
+        // commit can otherwise look like a successful, older snapshot.
+        let page_size: u64 = db.query_row("PRAGMA page_size", [], |row| row.get(0))?;
         ensure!(
-            busy == 0 && frames > 0 && written == frames,
-            "DB 변경 기록을 복구할 수 없습니다. 원래 앱에서 확인한 뒤 다시 복사하세요."
+            busy == 0
+                && frames > 0
+                && written == frames
+                && frames >= i64::from(committed)
+                && wal_bytes == 32 + frames as u64 * (24 + page_size),
+            "DB 변경 기록 전체를 복구할 수 없습니다. 원래 앱에서 확인한 뒤 다시 복사하세요."
         );
     }
     db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA foreign_keys=ON;")?;
@@ -475,13 +558,23 @@ fn copy_closed_database(source: &Path, staging: &Path) -> Result<()> {
     Ok(())
 }
 
-fn migrate_copy(staging: &Path) -> Result<()> {
+fn migrate_copy(staging: &Path, restore: bool) -> Result<()> {
     let db =
         Connection::open_with_flags(staging.join(DATABASE), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
     notes::rebind_documents(&db, staging)?;
-    Store::migrate(&db, staging, false)?;
-    db.close().map_err(|(_, e)| e)?;
+    if restore {
+        // First open switches the DB to WAL and resolves interrupted jobs. Do
+        // that on the private copy, with no workers, before sealing its hash.
+        // A crash during the subsequent live open can then be revalidated.
+        db.close().map_err(|(_, e)| e)?;
+        Store::open_database(staging, false)?
+            .close()
+            .map_err(|(_, e)| e)?;
+    } else {
+        Store::migrate(&db, staging, false)?;
+        db.close().map_err(|(_, e)| e)?;
+    }
     sync_file(&staging.join(DATABASE))
 }
 
@@ -531,9 +624,9 @@ impl Store {
         ensure!(!present(destination)?, "대상에 이미 데이터가 있습니다.");
         // A crash leaves no published root. An ordinary open must not materialize a
         // new, empty store here; only another explicit import may finish this move.
-        if target_lock.metadata()?.len() == 0 {
-            target_lock.set_len(1)?;
-            target_lock.sync_all()?;
+        if target_lock.0.metadata()?.len() == 0 {
+            target_lock.0.set_len(1)?;
+            target_lock.0.sync_all()?;
         }
         let staging = destination.with_file_name(format!(".import-{}", id()));
         fs::create_dir(&staging)?;
@@ -541,7 +634,7 @@ impl Store {
             fs::create_dir(staging.join("database"))?;
             copy_closed_database(source, &staging)?;
             finish_snapshot(source, &staging)?;
-            migrate_copy(&staging)?;
+            migrate_copy(&staging, false)?;
             open_snapshot(&staging)?;
             fs::remove_file(staging.join("backup.json"))?;
             for name in ["theme", "terminal-font"] {
@@ -626,10 +719,30 @@ impl Store {
             check_assets(&db, backup, Some(&staging))?;
             drop(db);
             check_workspaces(backup, &manifest, Some(&staging))?;
-            migrate_copy(&staging)?;
+            let recovering_files =
+                manifest["workspace_files"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|file| {
+                        file["path"].as_str().is_some_and(|p| {
+                            p.starts_with("workspaces/.closing-") && p.ends_with(".json")
+                        })
+                    });
+            if recovering_files {
+                check_workspaces(&staging, &manifest, None)?;
+            }
+            migrate_copy(&staging, true)?;
+            if recovering_files {
+                // Startup can finish an interrupted workspace close, moving
+                // or removing the journal and its staged files.
+                manifest["workspace_files"] = snapshot_workspaces(&staging, None)?;
+            }
             manifest["database_sha256"] = json!(png_hash(&staging.join(DATABASE))?);
+            manifest["restore_id"] = json!(id());
             write_manifest(&staging, &manifest)?;
-            publish(&staging, &pending)
+            publish(&staging, &pending)?;
+            Ok(())
         })();
         if result.is_err() {
             let _ = fs::remove_dir_all(staging);
@@ -640,7 +753,7 @@ impl Store {
 
 fn finish_snapshot(source: &Path, staging: &Path) -> Result<()> {
     check_assets(&open_snapshot(staging)?, source, Some(staging))?;
-    let workspace_files = copy_workspaces(source, staging)?;
+    let workspace_files = snapshot_workspaces(source, Some(staging))?;
     let manifest = json!({
         "format":1, "created_at":now(),
         "database_sha256":png_hash(&staging.join(DATABASE))?,
@@ -656,15 +769,19 @@ fn write_manifest(staging: &Path, manifest: &Value) -> Result<()> {
         serde_json::to_vec_pretty(&manifest)?,
     )?;
     sync_file(&staging.join("backup.json"))?;
-    validate(staging)
+    validate(staging)?;
+    Ok(())
 }
 
 fn rollback(root: &Path, previous: &Path) -> Result<()> {
+    let parent = root.parent().context("Missing parent directory")?;
     if present(root)? {
         fs::rename(root, sibling(root, &format!(".restore-failed-{}", id()))?)?;
+        sync_directory(parent)?;
     }
     fs::rename(previous, root)?;
-    sync_directory(root.parent().context("Missing parent directory")?)
+    sync_directory(parent)?;
+    Ok(())
 }
 
 // The deterministic previous directory is the swap journal. Do not archive it until
@@ -673,21 +790,28 @@ pub(super) fn open_workspace(root: &Path, allow_create: bool) -> Result<Connecti
     let pending = sibling(root, ".restore-pending")?;
     let previous = sibling(root, ".restore-previous")?;
     let parent = root.parent().context("Missing parent directory")?;
+    let mut restore = None;
     if present(&previous)? {
         Store::check_data_directory(&previous).context("직전 복구 폴더가 올바르지 않습니다.")?;
         if !present(root)? {
-            fs::rename(&previous, root)?;
-            sync_directory(parent)?;
+            rollback(root, &previous)?;
         } else {
             ensure!(!present(&pending)?, "복구 중인 데이터가 충돌합니다.");
-            if let Err(err) = validate(root) {
-                rollback(root, &previous)?;
-                return Err(err.context("복원이 중단되어 직전 데이터로 되돌렸습니다. 다시 여세요."));
-            }
+            restore = match validate(root) {
+                Ok(restore) => restore,
+                Err(err) => {
+                    rollback(root, &previous)?;
+                    return Err(
+                        err.context("복원이 중단되어 직전 데이터로 되돌렸습니다. 다시 여세요.")
+                    );
+                }
+            };
         }
+    } else if present(root)? {
+        finish_committed_restore(root)?;
     }
     if present(&pending)? {
-        validate(&pending).with_context(|| format!(
+        restore = validate(&pending).with_context(|| format!(
             "복원 데이터가 손상되었습니다. 기존 데이터를 열려면 {} 폴더를 다른 곳으로 옮기세요.",
             pending.display()
         ))?;
@@ -720,17 +844,26 @@ pub(super) fn open_workspace(root: &Path, allow_create: bool) -> Result<Connecti
         }
         let db = Store::open_database(root, new)?;
         if restoring {
-            fs::remove_file(root.join("backup.json"))?;
-            fs::rename(
-                &previous,
-                sibling(root, &format!("-before-restore-{}", id()))?,
-            )?;
+            let archive = archive_path(root, restore.unwrap_or_else(uuid::Uuid::new_v4))?;
+            ensure!(
+                !present(&archive)?,
+                "직전 데이터 보관 폴더가 이미 있습니다."
+            );
+            fs::rename(&previous, archive)?;
         }
         Ok(db)
     })();
-    if restoring && result.is_err() {
-        rollback(root, &previous)
-            .context("직전 데이터 복원에 실패했습니다. 복구 폴더를 보존하세요.")?;
+    if restoring {
+        if result.is_err() {
+            rollback(root, &previous)
+                .context("직전 데이터 복원에 실패했습니다. 복구 폴더를 보존하세요.")?;
+        } else {
+            // The archive rename commits the swap. Never roll back a cleanup
+            // failure or discard the manifest before that point.
+            sync_directory(parent)?;
+            fs::remove_file(root.join("backup.json"))?;
+            sync_directory(root)?;
+        }
     }
     result
 }

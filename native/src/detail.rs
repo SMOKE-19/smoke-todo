@@ -1,8 +1,12 @@
 use super::*;
+use serde::{Deserialize, de::IntoDeserializer};
 use smoke_todo_core::Status;
-use workspace::{STATUSES, rows};
+use smoke_todo_core::application::STATUSES;
+use smoke_ui::components::toolbar;
+use task_surface::{TaskCard, Verification};
+use workspace::rows;
 
-pub fn verdict_color(value: &str, cx: &Cx) -> Hsla {
+pub fn verdict_color(value: &str, cx: &App) -> Hsla {
     let t = cx.theme();
     match value {
         "PASS" => t.success,
@@ -46,122 +50,97 @@ pub fn verification_time(value: &str) -> String {
         .unwrap_or_else(|_| value.into())
 }
 
+pub(super) enum Movement<'a> {
+    To(&'static str),
+    Up(&'a str),
+    Down(Option<&'a str>),
+}
+
+fn parse_status(value: &str) -> Result<Status, serde::de::value::Error> {
+    Status::deserialize(value.into_deserializer())
+}
+
 impl Console {
     pub(super) fn verdicts(&self, summary: &Value, compact: bool, cx: &Cx) -> Div {
-        let mut bar = toolbar().gap_2();
-        if let Some(counts) = summary["counts"].as_object() {
-            for (current, count) in counts {
-                let label = muted(format!("{} {count}", current_label(current)), cx)
-                    .text_color(verdict_color(current, cx));
-                bar = bar.child(if compact {
-                    label
-                } else {
-                    label.rounded_md().bg(cx.theme().secondary).p_2()
-                });
-            }
-        }
-        bar
+        Verification::new(summary).badges(compact, cx)
     }
 
-    pub(super) fn moves(&self, task: &Value, cx: &Cx) -> Div {
+    pub(super) fn move_button(
+        &self,
+        surface: &str,
+        task: &TaskCard,
+        movement: Movement,
+        cx: &Cx,
+    ) -> Button {
+        let (action, label, status, before) = match movement {
+            Movement::To(to) => (to, format!("→ {}", display(to)), to, None),
+            Movement::Up(id) => ("up", "위로".into(), task.status, Some(id)),
+            Movement::Down(id) => ("down", "아래로".into(), task.status, id),
+        };
+        let key = task.key.clone();
+        let status = status.to_owned();
+        let before = before.map(str::to_owned);
+        self.action_button(
+            format!("{surface}:{}:move:{action}", key.id),
+            label,
+            cx,
+            move |s, w, c| {
+                s.drop_card(&key, &status, before.as_deref(), w, c);
+                Ok(())
+            },
+        )
+    }
+
+    pub(super) fn moves(&self, surface: &str, task: &TaskCard, cx: &Cx) -> Div {
         let mut bar = toolbar().gap_1();
-        let Ok(from) = serde_json::from_value::<Status>(task["status"].clone()) else {
+        let Ok(from) = parse_status(task.status) else {
             return bar;
         };
         for &status in STATUSES {
-            let to = serde_json::from_value::<Status>(json!(status)).unwrap();
-            if from.allows(to) || (from == Status::Archived && task["archived_from"] == status) {
-                bar = bar.child(self.operation(
-                    format!("→ {}", display(status)),
-                    "move_task",
-                    json!({"id":task["id"],"revision":task["revision"],"status":status}),
-                    cx,
-                ));
+            let to = parse_status(status).expect("registered status");
+            if from.allows(to) || (from == Status::Archived && task.archived_from == status) {
+                bar = bar.child(self.move_button(surface, task, Movement::To(status), cx));
             }
         }
         bar
     }
 
-    pub(super) fn properties(&self, task: &Value, summary: &Value, cx: &Cx) -> Div {
-        let mut pane = stack().gap_3().child(section("업무 속성"));
-        for (name, value) in [
-            ("수행 상태", display(text(task, "status")).to_owned()),
-            ("우선순위", display(text(task, "priority")).to_owned()),
-            ("프로젝트", self.project(text(task, "project_id"))),
-            ("예정일", local_time(text(task, "scheduled_at"))),
-            ("마감일", local_time(text(task, "due_at"))),
-            ("업무 유형", display(text(task, "lifecycle")).into()),
-            ("리비전", format!("r{}", task["revision"])),
-        ] {
-            pane = pane.child(
-                div()
-                    .flex()
-                    .child(muted(name, cx).w(px(78.)).flex_shrink_0())
-                    .child(div().flex_1().min_w_0().child(if value.is_empty() {
-                        "미지정".into()
-                    } else {
-                        value
-                    })),
-            );
-        }
-        if task["parent_id"].is_string() {
-            pane = pane.child(muted(
-                if task["required_child"] == false {
-                    "선택 하위 업무"
-                } else {
-                    "필수 하위 업무"
-                },
-                cx,
-            ));
-        }
-        pane.child(
-            div()
-                .pt_3()
-                .border_t_1()
-                .border_color(cx.theme().border)
-                .child(muted(
-                    format!("현재 검증 상태   ·   채택 명세 v{}", summary["number"]),
-                    cx,
-                )),
-        )
-        .child(self.verdicts(summary, true, cx))
-        .child(muted(
-            if rows(&summary["checks"]).next().is_none() {
-                "등록한 검증 조건 없음"
-            } else {
-                "검증 결과는 수행 상태를 변경하지 않습니다."
-            },
-            cx,
-        ))
-    }
-
     pub(super) fn picker(&self, cx: &Cx) -> Div {
+        let search_id = match self.page.task_id() {
+            Some(id) => format!("detail:{id}:picker:search"),
+            None => "picker:search".into(),
+        };
         stack()
             .child(Input::new(&self.search))
             .child(
-                self.button("업무 검색 · 제목 또는 ID", cx, |s, _, c| {
-                    let q = s.search.read(c).value().to_string();
-                    let store = s.store.clone();
-                    let generation = s.generation;
-                    let job = c.background_executor().spawn(async move {
-                        store.query("task_picker", json!({"q":q,"limit":20}))
-                    });
-                    c.spawn(async move |weak, c| {
-                        let result = job.await;
-                        let _ = weak.update(c, |s, c| {
-                            if generation != s.generation {
-                                return;
-                            }
-                            match result {
-                                Ok(v) => s.ui.picks = v,
-                                Err(e) => s.notice = e.to_string(),
-                            }
-                            c.notify();
+                self.action_button(
+                    search_id,
+                    "업무 검색 · 제목 또는 ID",
+                    cx,
+                    |s, _, c| {
+                        let q = s.search.read(c).value().to_string();
+                        let store = s.store.clone();
+                        let generation = s.generation;
+                        let job = c.background_executor().spawn(async move {
+                            store.query("task_picker", json!({"q":q,"limit":20}))
                         });
-                    })
-                    .detach();
-                    Ok(())
-                })
+                        c.spawn(async move |weak, c| {
+                            let result = job.await;
+                            let _ = weak.update(c, |s, c| {
+                                if generation != s.generation {
+                                    return;
+                                }
+                                match result {
+                                    Ok(v) => s.ui.picks = v,
+                                    Err(e) => s.notice = e.to_string(),
+                                }
+                                c.notify();
+                            });
+                        })
+                        .detach();
+                        Ok(())
+                    },
+                )
                 .icon(IconName::Search),
             )
             .children(
@@ -179,10 +158,15 @@ impl Console {
         let mut pane = stack()
             .child(id.clone())
             .child(
-                self.button("업무 ID 복사", cx, move |_, _, c| {
-                    c.write_to_clipboard(ClipboardItem::new_string(id.clone()));
-                    Ok(())
-                })
+                self.action_button(
+                    format!("detail:{id}:copy-id"),
+                    "업무 ID 복사",
+                    cx,
+                    move |_, _, c| {
+                        c.write_to_clipboard(ClipboardItem::new_string(id.clone()));
+                        Ok(())
+                    },
+                )
                 .icon(IconName::Copy),
             )
             .child(section("다른 업무로 병합"))
@@ -191,21 +175,27 @@ impl Console {
             let mut request = args.clone();
             request["into"] = item["id"].clone();
             let target = format!("{} · {}", text(item, "title"), text(item, "id"));
-            pane = pane.child(self.button(text(item, "title"), cx, move |s, w, c| {
-                let args = request.clone();
-                s.form(
-                    &format!("{target}에 병합하려면 ‘병합’을 입력하세요."),
-                    String::new(),
-                    move |store, input| {
-                        ensure!(input.trim() == "병합", "확인 문구가 다릅니다");
-                        command(store, "merge_task", args.clone())?;
-                        Ok(json!({"return_to_task":args["into"]}))
-                    },
-                    w,
-                    c,
-                );
-                Ok(())
-            }));
+            let action_id = format!("detail:{}:merge:{}", text(task, "id"), text(item, "id"));
+            pane = pane.child(self.action_button(
+                action_id,
+                text(item, "title"),
+                cx,
+                move |s, w, c| {
+                    let args = request.clone();
+                    s.form(
+                        &format!("{target}에 병합하려면 ‘병합’을 입력하세요."),
+                        String::new(),
+                        move |store, input| {
+                            ensure!(input.trim() == "병합", "확인 문구가 다릅니다");
+                            command(store, "merge_task", args.clone())?;
+                            Ok(json!({"return_to_task":args["into"]}))
+                        },
+                        w,
+                        c,
+                    );
+                    Ok(())
+                },
+            ));
         }
         pane
     }
@@ -233,9 +223,10 @@ impl Console {
             .border_b_1()
             .border_color(cx.theme().border)
             .pb_2();
-        for (i, (name, page)) in [
-            ("개요", Page::Task(id.into())),
+        for (i, (tab_id, name, page)) in [
+            ("overview", "개요", Page::Task(id.into())),
             (
+                "children",
                 "하위 업무",
                 Page::TaskTab {
                     id: id.into(),
@@ -243,33 +234,58 @@ impl Console {
                 },
             ),
             (
+                "resources",
                 "자료",
                 Page::TaskTab {
                     id: id.into(),
                     tab: "자료",
                 },
             ),
-            ("명세 · 검증", Page::Contract(id.into())),
-            ("이력", Page::History(id.into())),
+            ("contract", "명세 · 검증", Page::Contract(id.into())),
+            ("history", "이력", Page::History(id.into())),
         ]
         .into_iter()
         .enumerate()
         {
-            let btn = self.link(name, page, cx).ghost();
+            let btn = self
+                .action_button(
+                    format!("detail:{id}:tab:{tab_id}"),
+                    name,
+                    cx,
+                    move |s, w, c| s.go(page.clone(), w, c),
+                )
+                .ghost();
             tabs = tabs.child(if active == i {
                 div().border_b_2().border_color(cx.theme().ring).child(btn)
             } else {
                 div().child(btn)
             });
         }
+        let card = TaskCard::new(task, summary, &self.data.projects);
+        let advanced = self
+            .action_button(
+                format!("detail:{id}:advanced"),
+                "고급 정보",
+                cx,
+                |s, _, _| {
+                    s.ui.advanced = !s.ui.advanced;
+                    Ok(())
+                },
+            )
+            .ghost()
+            .icon(if self.ui.advanced {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            });
         let mut props = stack()
             .bg(cx.theme().sidebar)
             .rounded_md()
             .p_4()
             .gap_3()
-            .child(self.properties(task, summary, cx))
-            .child(self.moves(task, cx))
-            .child(self.toggle("고급 정보", true, cx));
+            .child(card.properties(&self.layout_config.active, cx))
+            .child(self.moves("detail", &card, cx))
+            .child(advanced);
         if self.ui.advanced {
             props = props.child(self.advanced_task(task, cx));
         }
@@ -285,10 +301,10 @@ impl Console {
                             .min_w_0()
                             .font_weight(FontWeight::BOLD)
                             .text_size(px(23.))
-                            .child(text(task, "title").to_owned()),
+                            .child(card.title),
                     )
                     .child(
-                        muted(display(text(task, "status")), cx)
+                        muted(display(card.status), cx)
                             .bg(cx.theme().accent)
                             .text_color(cx.theme().ring)
                             .rounded_md()
@@ -299,10 +315,15 @@ impl Console {
             .child(tabs);
         if self.ui.compact {
             main = main.child(
-                self.button("업무 속성", cx, |s, _, _| {
-                    s.ui.properties_open = !s.ui.properties_open;
-                    Ok(())
-                })
+                self.action_button(
+                    format!("detail:{id}:properties"),
+                    "업무 속성",
+                    cx,
+                    |s, _, _| {
+                        s.ui.properties_open = !s.ui.properties_open;
+                        Ok(())
+                    },
+                )
                 .icon(IconName::PanelRight),
             );
             if self.ui.properties_open {

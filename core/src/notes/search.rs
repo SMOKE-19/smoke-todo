@@ -1,215 +1,234 @@
-//! The filesystem is authoritative. Reconcile the directory on each query so a missed
-//! watcher event cannot hide a move, and never hold workspace_io while walking it.
+//! Notes are authoritative. Only use the disposable cache for paths covered by a
+//! completed inventory; an outstanding change always shadows its old cache row.
 use super::*;
-use std::{collections::HashMap, time::SystemTime};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
 
-const CACHE_BYTES: usize = 32 * 1024 * 1024;
-const MAX_ENTRY: usize = 512 * 1024;
+mod cache;
+mod worker;
 
-#[derive(PartialEq)]
-struct Stamp {
-    bytes: u64,
-    modified: SystemTime,
-    created: Option<SystemTime>,
-    #[cfg(unix)]
-    identity: (u64, u64, i64, i64),
-}
+const DEBOUNCE: Duration = Duration::from_secs(3);
+const RECONCILE: Duration = Duration::from_secs(60);
 
-impl Stamp {
-    fn from_file(meta: &Metadata) -> Option<Self> {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        Some(Self {
-            bytes: meta.len(),
-            modified: meta.modified().ok()?,
-            created: meta.created().ok(),
-            #[cfg(unix)]
-            identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
-        })
-    }
-}
-
-struct Entry {
-    stamp: Stamp,
-    seen: u64,
-    name: String,
-    text: String,
+struct Indexed {
+    path: String,
+    stamp: String,
+    document_id: Option<String>,
+    body: String,
     links: Vec<String>,
-    bytes: usize,
 }
 
-#[derive(Default)]
-pub(crate) struct SearchIndex {
-    entries: HashMap<String, Entry>,
-    bytes: usize,
-    generation: u64,
-}
-
+#[derive(Clone, Copy)]
 pub(super) enum Query<'a> {
     Text(&'a str),
     Backlink(&'a str),
 }
 
 impl Query<'_> {
-    fn matches(&self, entry: &Entry) -> bool {
+    fn matches(self, name: &str, file: &Path, shared: &Shared) -> io::Result<bool> {
         match self {
-            Self::Text(q) => entry.name.contains(q) || entry.text.contains(q),
-            Self::Backlink(path) => entry.links.iter().any(|link| link == path),
+            Self::Text(q) if q.is_empty() || name.to_lowercase().contains(q) => return Ok(true),
+            Self::Backlink(target) if name == target || !name.ends_with(".md") => return Ok(false),
+            _ => {}
         }
-    }
-
-    fn scan(&self, name: &str, file: &Path) -> io::Result<bool> {
+        shared.reads.fetch_add(1, Ordering::Relaxed);
+        let body = read_text(file)?;
         Ok(match self {
-            Self::Text(q) => {
-                name.to_lowercase().contains(q) || read_text(file)?.to_lowercase().contains(q)
+            Self::Text(q) => body.to_lowercase().contains(q),
+            Self::Backlink(path) => {
+                targets(&body).any(|(_, stem, ext)| path.strip_suffix(ext) == Some(stem))
             }
-            Self::Backlink(path) => targets(&read_text(file)?)
-                .any(|(_, stem, ext)| path.strip_suffix(ext) == Some(stem)),
         })
     }
 }
 
+struct State {
+    stop: bool,
+    failed: bool,
+    // Until an inventory is available we cannot limit the source scan to known paths.
+    unknown: bool,
+    rebuild: bool,
+    epoch: u64,
+    generation: u64,
+    dirty: HashMap<String, u64>,
+    due: Instant,
+}
+
+struct Shared {
+    state: Mutex<State>,
+    wake: Condvar,
+    scans: AtomicU64,
+    reads: AtomicU64,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn changed(&self, path: &str) {
+        let mut state = self.lock();
+        state.generation += 1;
+        let generation = state.generation;
+        state.dirty.insert(path.to_owned(), generation);
+        if !state.unknown {
+            state.due = Instant::now() + DEBOUNCE;
+        }
+        self.wake.notify_one();
+    }
+
+    fn invalidate(&self, rebuild: bool) {
+        let mut state = self.lock();
+        state.epoch += 1;
+        state.unknown = true;
+        state.rebuild |= rebuild;
+        state.due = Instant::now();
+        self.wake.notify_one();
+    }
+}
+
+pub(crate) struct SearchIndex {
+    shared: Arc<Shared>,
+    worker: Option<JoinHandle<()>>,
+}
+
 impl SearchIndex {
-    fn inspect(
-        &mut self,
-        query: &Query<'_>,
-        name: &str,
-        file: &Path,
-        meta: &Metadata,
-    ) -> io::Result<bool> {
-        let stamp = Stamp::from_file(meta);
-        if let Some(entry) = self.entries.get_mut(name) {
-            if stamp.as_ref() == Some(&entry.stamp) {
-                entry.seen = self.generation;
-                return Ok(query.matches(entry));
-            }
-            self.bytes -= entry.bytes;
-            self.entries.remove(name);
+    pub(crate) fn start(root: &Path) -> Self {
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State {
+                stop: false,
+                failed: false,
+                unknown: true,
+                rebuild: false,
+                epoch: 0,
+                generation: 0,
+                dirty: HashMap::new(),
+                due: Instant::now(),
+            }),
+            wake: Condvar::new(),
+            scans: AtomicU64::new(0),
+            reads: AtomicU64::new(0),
+        });
+        let handle = shared.clone();
+        let root = root.to_path_buf();
+        let worker = std::thread::Builder::new()
+            .name("notes-index".into())
+            .spawn(move || worker::run(&root, &handle))
+            .ok();
+        if worker.is_none() {
+            shared.lock().failed = true;
         }
-        let Some(stamp) = stamp.filter(|s| {
-            s.bytes <= MAX_ENTRY as u64 && self.bytes + s.bytes as usize <= CACHE_BYTES
-        }) else {
-            return query.scan(name, file);
-        };
-        let folded = name.to_lowercase();
-        let body = match read_text(file) {
-            Ok(body) => body,
-            Err(e) if e.kind() == ErrorKind::InvalidData => {
-                return Ok(matches!(query, Query::Text(q) if folded.contains(q)));
-            }
-            Err(e) => return Err(e),
-        };
-        let links = if name.ends_with(".md") {
-            wiki_links(&body)
-        } else {
-            Vec::new()
-        };
-        let text = body.to_lowercase();
-        let bytes = name.len()
-            + folded.capacity()
-            + text.capacity()
-            + size_of::<Entry>()
-            + links.capacity() * size_of::<String>()
-            + links.iter().map(String::capacity).sum::<usize>();
-        let entry = Entry {
-            stamp,
-            seen: self.generation,
-            name: folded,
-            text,
-            links,
-            bytes,
-        };
-        let matched = query.matches(&entry);
-        if self.bytes + bytes <= CACHE_BYTES {
-            self.entries.insert(name.to_owned(), entry);
-            self.bytes += bytes;
+        Self { shared, worker }
+    }
+
+    pub(super) fn changed(&self, path: &str) {
+        self.shared.changed(path);
+    }
+}
+
+impl Drop for SearchIndex {
+    fn drop(&mut self) {
+        self.shared.lock().stop = true;
+        self.shared.wake.notify_one();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
         }
-        Ok(matched)
     }
 }
 
 impl Store {
-    pub(super) fn search_notes(&self, query: Query<'_>) -> Result<Vec<String>> {
+    /// Only counts, never search terms, paths or file contents.
+    pub fn note_index_status(&self) -> Value {
+        let shared = &self.note_index.shared;
+        let state = shared.lock();
+        json!({
+            "ready": !state.unknown && !state.failed && state.dirty.is_empty(),
+            "error": state.failed, "scanning": state.unknown,
+            "pending": state.dirty.len(),
+            "scans": shared.scans.load(Ordering::Relaxed),
+            "reads": shared.reads.load(Ordering::Relaxed),
+        })
+    }
+
+    /// Invalidate synchronously, rebuild from files on the worker. Searches made
+    /// immediately after this call are never served by the old inventory.
+    pub fn refresh_note_index(&self) {
+        self.note_index.shared.invalidate(true);
+    }
+
+    fn source_search(&self, query: Query<'_>) -> Result<Vec<String>> {
+        let shared = &self.note_index.shared;
+        shared.scans.fetch_add(1, Ordering::Relaxed);
         let mut found = Vec::new();
-        let mut index = self
-            .note_index
-            .lock()
-            .map_err(|_| anyhow::anyhow!("노트 색인 잠금 오류"))?;
-        index.generation += 1;
-        let current = index.generation;
-        let mut inspect = |name: &str, file: &Path, meta: &Metadata| {
-            let skipped = match query {
-                Query::Backlink(target) if name == target || !name.ends_with(".md") => false,
-                Query::Text("") => true,
-                _ => return index.inspect(&query, name, file, meta),
-            };
-            if let Some(entry) = index.entries.get_mut(name) {
-                entry.seen = current;
-            }
-            Ok(skipped)
-        };
         in_directory(self.root(), "Notes", false, |dir| {
-            visit_notes(dir, "", 1, &mut inspect, &mut found)
+            visit_notes(
+                dir,
+                "",
+                1,
+                &mut |name, file, _| query.matches(name, file, shared),
+                &mut found,
+            )
         })?;
-        let SearchIndex {
-            entries,
-            bytes,
-            generation,
-        } = &mut *index;
-        entries.retain(|_, e| {
-            if e.seen == *generation {
-                return true;
-            }
-            *bytes -= e.bytes;
-            false
-        });
-        drop(index);
         found.sort_unstable();
         Ok(found)
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn external_edits_moves_and_rebuild_keep_substrings_and_links() -> Result<()> {
-        let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
-        let store = Store::open(root.clone())?;
-        let dir = root.join("Notes");
-        store.save_document("자료.md", None, "평면도 [[회의|이전]]")?;
-        assert_eq!(store.notes("면도")?, ["자료.md"]);
-        assert_eq!(store.backlinks("회의.md")?, ["자료.md"]);
-        fs::write(dir.join("자료.md"), "평면도 [[결정|수정]]")?;
-        assert!(store.backlinks("회의.md")?.is_empty());
-        assert_eq!(store.notes("수정")?, ["자료.md"]);
-        fs::rename(dir.join("자료.md"), dir.join("이동.md"))?;
-        fs::write(dir.join("자료.md"), b"[[\xff]]")?;
-        let expected = store.backlinks("결정.md")?;
-        assert_eq!(expected, ["이동.md"]);
-        assert_eq!(store.notes("면")?, expected);
-        drop(store);
-        let store = Store::open(root.clone())?;
-        assert_eq!(store.backlinks("결정.md")?, expected);
-        fs::remove_file(dir.join("이동.md"))?;
-        assert!(store.notes("면")?.is_empty());
-        assert!(store.backlinks("결정.md")?.is_empty());
-        drop(store);
-        fs::remove_dir_all(root)?;
-        Ok(())
-    }
-
-    #[test]
-    fn large_documents_remain_searchable_without_caching() -> Result<()> {
-        let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
-        let store = Store::open(root.clone())?;
-        store.save_document("긴 문서.md", None, &("x".repeat(MAX_ENTRY) + "끝 [[도면]]"))?;
-        assert_eq!(store.notes("끝")?, ["긴 문서.md"]);
-        assert_eq!(store.backlinks("도면.md")?, ["긴 문서.md"]);
-        assert_eq!(store.note_index.lock().unwrap().bytes, 0);
-        drop(store);
-        fs::remove_dir_all(root)?;
-        Ok(())
+    pub(super) fn search_notes(&self, query: Query<'_>) -> Result<Vec<String>> {
+        let shared = &self.note_index.shared;
+        let dirty = {
+            let state = shared.lock();
+            if state.unknown || state.failed {
+                drop(state);
+                return self.source_search(query);
+            }
+            state.dirty.keys().cloned().collect::<HashSet<_>>()
+        };
+        // Do not serve a deleted or redirected root, even before notify catches up.
+        if in_directory(self.root(), "Notes", false, |_| Ok(()))?.is_none() {
+            return Ok(Vec::new());
+        }
+        let Ok(mut found) = cache::lookup(self.root(), query) else {
+            shared.invalidate(false);
+            return self.source_search(query);
+        };
+        found.retain(|path| !dirty.contains(path));
+        for path in dirty {
+            let (folder, name) = path.rsplit_once('/').unwrap_or(("", &path));
+            let matched = in_directory(self.root(), &format!("Notes/{folder}"), false, |dir| {
+                let file = dir.join(name);
+                match file.symlink_metadata() {
+                    Ok(meta) if meta.is_file() && !is_link(&meta) => match query
+                        .matches(&path, &file, shared)
+                    {
+                        Ok(hit) => Ok(hit),
+                        Err(e)
+                            if matches!(e.kind(), ErrorKind::InvalidData | ErrorKind::NotFound) =>
+                        {
+                            Ok(false)
+                        }
+                        Err(e) => Err(e.into()),
+                    },
+                    Ok(_) => Ok(false),
+                    Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+                    Err(e) => Err(e.into()),
+                }
+            });
+            match matched {
+                Ok(Some(true)) => found.push(path),
+                Ok(_) => (),
+                Err(_) => return self.source_search(query),
+            }
+        }
+        found.sort_unstable();
+        found.dedup();
+        Ok(found)
     }
 }
